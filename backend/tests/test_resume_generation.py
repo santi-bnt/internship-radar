@@ -121,6 +121,7 @@ from app.services.resume_skills import (
     build_verified_skill_registry,
     canonicalize_skill,
 )
+from app.services.tuki_project import TUKI_PROJECT
 from app.services.seed import seed_profile_and_sources
 
 
@@ -449,6 +450,50 @@ def software_job() -> SimpleNamespace:
         "Build C++ and Python software using object-oriented programming, data structures, algorithms, Linux, Git, REST APIs, and testing.",
         "Software",
     )
+
+
+@pytest.mark.parametrize(
+    ("current_job", "expected_bullet"),
+    [
+        (embedded_job(), "five-channel PWM servo control"),
+        (job("Robotics Controls Intern", "Develop robotic systems with five-finger motion, PWM, UART, control integration, and gesture simulation.", "Robotics"), "independent finger control"),
+        (job("Computer Vision Intern", "Implement computer vision, MediaPipe hand tracking, per-finger calibration, and signal processing.", "Computer Vision"), "One Euro filtering"),
+        (job("Frontend Software Engineering Intern", "Build web software using Next.js, TypeScript, and Three.js with automated tests.", "Software Engineering"), "Next.js and Three.js"),
+    ],
+)
+def test_tuki_is_evaluated_as_one_role_specific_personal_project(current_job, expected_bullet):
+    candidate = profile()
+    candidate.user_id = "tuki-candidate"
+    candidate.projects_json.append(deepcopy(TUKI_PROJECT))
+    current_job.owner_user_id = candidate.user_id
+
+    content = generate_local_content(current_job, candidate)
+    selected = next((item for item in content.projects if item.name == TUKI_PROJECT["name"]), None)
+
+    assert selected is not None
+    assert selected.bullets
+    assert any(expected_bullet.casefold() in bullet.casefold() for bullet in selected.bullets)
+    assert not any(term in " ".join(selected.bullets).casefold() for term in (
+        "pid", "closed-loop", "closed loop", "mechanical calibration completed",
+    ))
+    assert sum(item.name == TUKI_PROJECT["name"] for item in content.projects) == 1
+
+
+def test_tuki_is_not_promoted_over_stronger_fpga_evidence():
+    candidate = profile()
+    candidate.user_id = "tuki-candidate"
+    candidate.projects_json.append(deepcopy(TUKI_PROJECT))
+    current_job = job(
+        "FPGA RTL Design Intern",
+        "Design and verify Verilog RTL on FPGA using digital logic, testbenches, simulation, and Intel MAX 10.",
+        "FPGA / Digital Design",
+    )
+    current_job.owner_user_id = candidate.user_id
+
+    content = generate_local_content(current_job, candidate)
+
+    assert content.projects[0].name == "Intel MAX 10 Robotic Arm Controller"
+    assert TUKI_PROJECT["name"] not in {item.name for item in content.projects[:2]}
 
 
 def maps_job(description: str | None = None) -> SimpleNamespace:

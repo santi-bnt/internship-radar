@@ -604,7 +604,10 @@ def validate_generated_resume(
     plan_decisions = plan_snapshot.get("resume_decisions", {}) if plan_snapshot else {}
     if plan_decisions.get("status") == "PLANNED":
         rendered_projects = [project.name for project in content.projects]
-        if rendered_projects != list(plan_decisions.get("selected_projects", [])):
+        selected_projects = list(plan_decisions.get("selected_projects", []))
+        if [sanitize_resume_text(name) for name in rendered_projects] != [
+            sanitize_resume_text(name) for name in selected_projects
+        ]:
             raise ValueError("Rendered projects do not match the TailoringPlan decisions.")
     summary_words = len(_words(content.summary))
     is_kospie = content.application_type == "KOSPIE_PROGRAM"
@@ -657,7 +660,7 @@ def validate_generated_resume(
         )
     seen_bullets: set[str] = set()
     for project in content.projects:
-        source = project_map.get(project.name)
+        source = project_map.get(project.name) or project_map.get(sanitize_resume_text(project.name))
         if source is None:
             raise ValueError(f"Unverified project: {project.name}")
         repository_url = _item_value(source, "repository_url", "github_url", "url") or None
@@ -1578,7 +1581,11 @@ def _projects_from_tailoring_plan(
     registry = build_verified_skill_registry(profile)
     projects: list[dict[str, Any]] = []
     for name in plan.resume_decisions.selected_projects:
-        source = sources.get(name)
+        # Project evaluation keeps source names intact, while resume-safe
+        # rendering sanitizes punctuation (for example an em dash to a
+        # hyphen). Resolve against the same canonicalized key so verified
+        # projects with typographic names are not silently dropped.
+        source = sources.get(name) or sources.get(sanitize_resume_text(name))
         if source is None:
             continue
         source = project_role_view(source, _role_evidence_family(plan.role_categories))
