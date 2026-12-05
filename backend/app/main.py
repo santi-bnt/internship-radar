@@ -13,6 +13,7 @@ from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Req
 from fastapi.responses import JSONResponse
 from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import Session, joinedload, selectinload
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.core.config import settings
 from app.db.init_db import init_db
@@ -164,6 +165,7 @@ from app.services.resume_generation import (
     sanitize_resume_text,
 )
 from app.services.resume_skills import grouped_verified_skill_registry
+from app.services.tuki_project import contains_tuki_project, merge_tuki_project
 from app.services.tailoring_plan import job_content_hash
 from app.services.resume_generation_queue import resume_generation_queue
 from app.services.research_opportunities import analyze_research_opportunity
@@ -804,6 +806,35 @@ def update_resume_profile(
     db.commit()
     db.refresh(profile)
     return profile
+
+
+@app.post("/api/resume-profile/projects/tuki")
+def attach_tuki_to_resume_profile(
+    user_id: str = Depends(require_private_api),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    """Attach the verified project only to the authenticated primary profile."""
+    if user_id != settings.effective_primary_user_id:
+        raise HTTPException(status_code=403, detail="TUKI can only be added to the primary candidate profile.")
+    profile = db.scalar(
+        select(ResumeProfile)
+        .where(ResumeProfile.user_id == user_id)
+        .with_for_update()
+    )
+    if profile is None:
+        raise HTTPException(status_code=404, detail="Resume Profile not found.")
+    projects, changed = merge_tuki_project(profile.projects_json)
+    if changed:
+        profile.projects_json = projects
+        flag_modified(profile, "projects_json")
+        db.commit()
+        db.refresh(profile)
+    return {
+        "added": changed,
+        "project_name": "TUKI — Five-Finger Robotic Hand & Digital Twin",
+        "project_count": len(profile.projects_json or []),
+        "tuki_count": sum(1 for project in (profile.projects_json or []) if contains_tuki_project([project])),
+    }
 
 
 @app.get(

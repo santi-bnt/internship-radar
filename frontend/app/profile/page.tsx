@@ -30,6 +30,29 @@ function parseCourseworkLines(text: string): Array<string | Record<string, unkno
   });
 }
 
+function isSantiagoResumeProfile(profile: ResumeProfile): boolean {
+  try {
+    const url = new URL(profile.github_url);
+    return url.hostname.toLowerCase() === "github.com"
+      && url.pathname.replace(/\/$/, "").toLowerCase() === "/santi-bnt";
+  } catch {
+    return false;
+  }
+}
+
+function hasTukiProject(projects: Array<Record<string, unknown>>): boolean {
+  return projects.some((project) => {
+    const name = String(project.name ?? project.title ?? project.short_name ?? "")
+      .toLowerCase().replace(/[^a-z0-9]/g, "");
+    const repository = String(project.repository_url ?? project.github_url ?? project.url ?? "")
+      .toLowerCase().replace(/\.git\/?$/, "").replace(/\/$/, "");
+    return name === "tuki"
+      || name === "tukifivefingerrobotichanddigitaltwin"
+      || (name.startsWith("tuki") && /(robotichand|digitaltwin|fivefinger)/.test(name))
+      || repository === "https://github.com/santi-bnt/t.u.k.i.";
+  });
+}
+
 export default function ProfilePage() {
   const [profile, setProfile] = useState<Profile | null>(null);
   const [message, setMessage] = useState("");
@@ -37,6 +60,7 @@ export default function ProfilePage() {
   const [testingEmail, setTestingEmail] = useState(false);
   const [resumeProfile, setResumeProfile] = useState<ResumeProfile | null>(null);
   const [verifiedSkillGroups, setVerifiedSkillGroups] = useState<VerifiedSkillGroup[]>([]);
+  const [attachingTuki, setAttachingTuki] = useState(false);
 
   const loadVerifiedSkills = useCallback(async () => {
     setVerifiedSkillGroups(
@@ -128,6 +152,24 @@ export default function ProfilePage() {
     }
   }
 
+  async function attachTukiProject() {
+    setAttachingTuki(true);
+    try {
+      const result = await api<{ added: boolean; project_name: string }>(
+        "/api/resume-profile/projects/tuki",
+        { method: "POST", body: JSON.stringify({}) },
+      );
+      const refreshed = await api<ResumeProfile>("/api/resume-profile");
+      setResumeProfile(refreshed);
+      await loadVerifiedSkills();
+      setMessage(result.added ? `${result.project_name} added to your verified projects.` : "TUKI was already in your verified projects.");
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Could not add TUKI to Resume Profile.");
+    } finally {
+      setAttachingTuki(false);
+    }
+  }
+
   async function sendTestEmail() {
     if (!profile) return;
     setTestingEmail(true);
@@ -174,6 +216,20 @@ export default function ProfilePage() {
           <section className="form-section resume-profile-section">
             <div className="form-section-title"><UserRound size={19} /><h2>Resume Profile</h2></div>
             <p className="section-description">Verified facts available to the tailored-resume generator. Leave unconfirmed information empty.</p>
+            {isSantiagoResumeProfile(resumeProfile) && (
+              <div className="verified-skills-panel">
+                <h3>TUKI — Five-Finger Robotic Hand &amp; Digital Twin</h3>
+                <p>Personal project evidence for resume tailoring. Technologies remain linked to this project and are not recorded as professional employment.</p>
+                <a href="https://github.com/santi-bnt/T.U.K.I." target="_blank" rel="noreferrer">GitHub repository</a>
+                <span> · </span>
+                <a href="https://tuki-arm.vercel.app/" target="_blank" rel="noreferrer">Demo</a>
+                <div className="header-actions">
+                  <button type="button" className="button secondary" onClick={() => void attachTukiProject()} disabled={saving || attachingTuki || hasTukiProject(resumeProfile.projects_json)}>
+                    <Plus size={16} /> {hasTukiProject(resumeProfile.projects_json) ? "TUKI is in your project profile" : attachingTuki ? "Adding TUKI…" : "Add TUKI to Resume Profile"}
+                  </button>
+                </div>
+              </div>
+            )}
             <div className="verified-skills-panel">
               <h3>Verified Skills</h3>
               <p>Read-only canonical registry built from explicit profile, project, course, and experience evidence.</p>
