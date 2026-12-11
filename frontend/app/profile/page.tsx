@@ -53,6 +53,18 @@ function hasTukiProject(projects: Array<Record<string, unknown>>): boolean {
   });
 }
 
+function hasCutyProject(projects: Array<Record<string, unknown>>): boolean {
+  return projects.some((project) => {
+    const name = String(project.name ?? project.title ?? project.short_name ?? project.display_name ?? "")
+      .toLowerCase().replace(/[^a-z0-9]/g, "");
+    const repository = String(project.repository_url ?? project.github_url ?? project.url ?? "")
+      .toLowerCase().replace(/\.git\/?$/, "").replace(/\/$/, "");
+    return ["cuty", "cutydesktopcompanionrobot", "cutycompanionrobot", "companionunitthatyaps", "cutycompanionunitthatyaps", "cuteutilitythatyaps"].includes(name)
+      || (name.startsWith("cuty") && /(robot|companion|yaps)/.test(name))
+      || repository === "https://github.com/santi-bnt/c.u.t.y";
+  });
+}
+
 export default function ProfilePage() {
   const [profile, setProfile] = useState<Profile | null>(null);
   const [message, setMessage] = useState("");
@@ -61,6 +73,7 @@ export default function ProfilePage() {
   const [resumeProfile, setResumeProfile] = useState<ResumeProfile | null>(null);
   const [verifiedSkillGroups, setVerifiedSkillGroups] = useState<VerifiedSkillGroup[]>([]);
   const [attachingTuki, setAttachingTuki] = useState(false);
+  const [attachingCuty, setAttachingCuty] = useState(false);
 
   const loadVerifiedSkills = useCallback(async () => {
     setVerifiedSkillGroups(
@@ -170,6 +183,24 @@ export default function ProfilePage() {
     }
   }
 
+  async function attachCutyProject() {
+    setAttachingCuty(true);
+    try {
+      const result = await api<{ updated: boolean; project_name: string }>(
+        "/api/resume-profile/projects/cuty",
+        { method: "POST", body: JSON.stringify({}) },
+      );
+      const refreshed = await api<ResumeProfile>("/api/resume-profile");
+      setResumeProfile(refreshed);
+      await loadVerifiedSkills();
+      setMessage(result.updated ? `${result.project_name} added to your verified projects.` : "C.U.T.Y. was already in your verified projects.");
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Could not add C.U.T.Y. to Resume Profile.");
+    } finally {
+      setAttachingCuty(false);
+    }
+  }
+
   async function sendTestEmail() {
     if (!profile) return;
     setTestingEmail(true);
@@ -226,6 +257,20 @@ export default function ProfilePage() {
                 <div className="header-actions">
                   <button type="button" className="button secondary" onClick={() => void attachTukiProject()} disabled={saving || attachingTuki || hasTukiProject(resumeProfile.projects_json)}>
                     <Plus size={16} /> {hasTukiProject(resumeProfile.projects_json) ? "TUKI is in your project profile" : attachingTuki ? "Adding TUKI…" : "Add TUKI to Resume Profile"}
+                  </button>
+                </div>
+              </div>
+            )}
+            {isSantiagoResumeProfile(resumeProfile) && (
+              <div className="verified-skills-panel">
+                <h3>C.U.T.Y. — Companion Unit That Yaps</h3>
+                <p>Team project evidence is linked to the project; the public repository does not assign subsystem ownership to individuals.</p>
+                <a href="https://github.com/santi-bnt/C.U.T.Y" target="_blank" rel="noreferrer">GitHub repository</a>
+                <span> · </span>
+                <a href="https://cuty.mx" target="_blank" rel="noreferrer">Project site</a>
+                <div className="header-actions">
+                  <button type="button" className="button secondary" onClick={() => void attachCutyProject()} disabled={saving || attachingCuty || hasCutyProject(resumeProfile.projects_json)}>
+                    <Plus size={16} /> {hasCutyProject(resumeProfile.projects_json) ? "C.U.T.Y. is in your project profile" : attachingCuty ? "Adding C.U.T.Y.…" : "Add C.U.T.Y. to Resume Profile"}
                   </button>
                 </div>
               </div>

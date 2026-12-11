@@ -139,7 +139,7 @@ VALID_SKILL_CATEGORIES = {
 ACTION_VERBS = {
     "added", "analyzed", "automated", "built", "configured", "created", "debugged",
     "designed", "developed", "implemented", "integrated", "modeled",
-    "optimized", "programmed", "simulated", "tested", "validated", "investigated",
+    "optimized", "programmed", "reports", "simulated", "tested", "validated", "investigated",
     "characterized", "measured", "experimented", "evaluated",
 }
 PROJECT_PRIORITIES = {

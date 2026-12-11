@@ -4,8 +4,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
-from app.services.resume_generation import generate_local_content, generate_structured_content, render_latex
-from app.services.resume_studio import STUDIO_PROFILES, analyze_studio_profile, build_studio_job, rank_studio_projects
+from app.services.resume_generation import fit_resume_to_one_page, generate_local_content, generate_structured_content, render_latex
+from app.services.resume_studio import STUDIO_PROFILES, analyze_studio_profile, build_studio_job, generate_studio_content, rank_studio_projects
+from app.services.cuty_project import CUTY_PROJECT
 from app.security.identity import JOSHUA_EMAIL, JOSHUA_USER_ID
 from app.security.rate_limit import sensitive_operation
 from conftest import security_headers
@@ -70,6 +71,42 @@ def test_role_relevance_changes_without_inflating_depth():
     assert software[radar]["components"]["technical_depth"] == embedded[radar]["components"]["technical_depth"]
     fpga = rank_studio_projects(profile, "fpga")
     assert next(item for item in fpga if item["name"] == "Intel MAX 10 Robotic Arm Controller")["components"]["relevance"] == 100
+
+
+@pytest.mark.parametrize(
+    ("profile_id", "expected_fragment"),
+    [("embedded", "FreeRTOS/CMSIS-RTOS2"), ("robotics", "Raspberry Pi 5"), ("software", "local process communication")],
+)
+def test_studio_uses_role_specific_cuty_evidence(profile_id, expected_fragment):
+    profile = candidate()
+    profile.projects_json = [deepcopy(CUTY_PROJECT)]
+    ranking = rank_studio_projects(profile, profile_id, limit=1)
+    cuty = next(item for item in ranking if item["name"] == CUTY_PROJECT["name"])
+    assert cuty["selected"]
+
+    content = generate_studio_content(build_studio_job(profile_id), profile, minimum_projects=1, project_limit=1)
+    selected = next(project for project in content.projects if project.name == CUTY_PROJECT["name"])
+    assert any(expected_fragment.casefold() in bullet.casefold() for bullet in selected.bullets)
+    assert "team" in " ".join(selected.bullets).casefold()
+
+
+def test_cuty_embedded_resume_passes_existing_one_page_pdf_fitter(monkeypatch):
+    profile = candidate()
+    top_project_names = [item["name"] for item in rank_studio_projects(profile, "embedded")[:2]]
+    top_projects = [deepcopy(item) for item in profile.projects_json if item["name"] in top_project_names]
+    profile.projects_json = [deepcopy(CUTY_PROJECT), *top_projects]
+    job = build_studio_job("embedded")
+    content = generate_studio_content(job, profile, minimum_projects=2, project_limit=3)
+    monkeypatch.setattr(
+        "app.services.resume_generation._compile_latex_artifact",
+        lambda _: (b"%PDF-1.4 test", 1, 85.0),
+    )
+
+    fitted, _, pdf, _ = fit_resume_to_one_page(content, job, profile)
+
+    assert pdf == b"%PDF-1.4 test"
+    assert fitted.quality_checks.one_page is True
+    assert any(project.name == CUTY_PROJECT["name"] for project in fitted.projects)
 
 
 def test_portfolio_selection_penalizes_redundant_capabilities():
