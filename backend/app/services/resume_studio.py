@@ -13,6 +13,7 @@ from app.services.resume_generation import (
     sanitize_resume_text, validate_generated_resume,
 )
 from app.services.resume_skills import select_job_skills
+from app.services.project_evidence import project_role_view
 
 
 STUDIO_PROFILES = {
@@ -84,8 +85,9 @@ def rank_studio_projects(profile: Any, profile_id: str, limit: int = 4) -> list[
     for index, item in enumerate(profile.projects_json or []):
         if not isinstance(item, dict) or item.get("is_resume_eligible", True) is not True:
             continue
-        name = _item_value(item, "name", "title")
-        bullets = _project_bullets(item)
+        role_view = project_role_view(item, profile_id) if profile_id in {"embedded", "robotics", "software"} else item
+        name = _item_value(role_view, "name", "title")
+        bullets = _project_bullets(role_view)
         if not name or len(bullets) < 2:
             continue
         # Implementation evidence, not the technology list, proves depth and integration.
@@ -95,7 +97,7 @@ def rank_studio_projects(profile: Any, profile_id: str, limit: int = 4) -> list[
                 evidence[key] = item[key]
         assessment = kospie_project_assessment(evidence, [])
         assessment["name"] = name
-        assessment["domains"] = project_engineering_domains(item)
+        assessment["domains"] = project_engineering_domains(role_view)
         components = assessment["components"]
         components["relevance"] = _relevance(profile_id, assessment)
         if "hardware timing" in assessment["depth_evidence"] and not set(assessment["domains"]) & {"Embedded Systems", "FPGA / Digital Systems"}:
@@ -174,11 +176,12 @@ def generate_studio_content(
     projects = []
     for assessment in chosen:
         source = profile.projects_json[assessment["source_index"]]
+        role_view = project_role_view(source, profile_id) if profile_id in {"embedded", "robotics", "software"} else source
         repository = _item_value(source, "repository_url", "github_url", "url") or None
         live = _item_value(source, "live_url") or None
         projects.append({
-            "name": assessment["name"], "bullets": _project_bullets(source),
-            "technologies": [sanitize_resume_text(x) for x in source.get("technologies", [])][:5],
+            "name": assessment["name"], "bullets": _project_bullets(role_view),
+            "technologies": [sanitize_resume_text(x) for x in role_view.get("technologies", [])][:5],
             "github_url": repository if source.get("is_public", True) and _valid_url(repository) else None,
             "live_url": live if _valid_url(live) else None,
             "status": _item_value(source, "status"), "dates": _item_value(source, "dates", "date"),

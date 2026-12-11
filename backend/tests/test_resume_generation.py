@@ -122,6 +122,7 @@ from app.services.resume_skills import (
     canonicalize_skill,
 )
 from app.services.tuki_project import TUKI_PROJECT
+from app.services.cuty_project import CUTY_PROJECT
 from app.services.seed import seed_profile_and_sources
 
 
@@ -494,6 +495,50 @@ def test_tuki_is_not_promoted_over_stronger_fpga_evidence():
 
     assert content.projects[0].name == "Intel MAX 10 Robotic Arm Controller"
     assert TUKI_PROJECT["name"] not in {item.name for item in content.projects[:2]}
+
+
+@pytest.mark.parametrize(
+    ("current_job", "expected_bullet"),
+    [
+        (embedded_job(), "FreeRTOS/CMSIS-RTOS2"),
+        (job("Robotics Systems Intern", "Integrate robotics, Raspberry Pi, STM32, OpenCV, UART, and motion control.", "Robotics"), "Raspberry Pi 5"),
+        (job("Computer Vision Intern", "Develop OpenCV, YuNet, face tracking, filtering, and visual perception.", "Computer Vision"), "YuNet face detection"),
+        (job("Software Engineering Intern", "Build Python systems, React and TypeScript interfaces, APIs, and integrated software.", "Software"), "local process communication"),
+    ],
+)
+def test_cuty_team_project_uses_role_specific_verified_evidence(current_job, expected_bullet):
+    candidate = profile()
+    candidate.user_id = "cuty-candidate"
+    candidate.projects_json.append(deepcopy(CUTY_PROJECT))
+    current_job.owner_user_id = candidate.user_id
+
+    content = generate_local_content(current_job, candidate)
+    selected = next((item for item in content.projects if item.name == CUTY_PROJECT["name"]), None)
+
+    assert selected is not None
+    assert any(expected_bullet.casefold() in bullet.casefold() for bullet in selected.bullets)
+    assert "team" in " ".join(selected.bullets).casefold()
+    assert not any(term in " ".join(selected.bullets).casefold() for term in (
+        "fully validated", "closed-loop", "closed loop", "pid control", "calibration completed",
+    ))
+    assert sum(item.name == CUTY_PROJECT["name"] for item in content.projects) == 1
+
+
+def test_cuty_is_not_promoted_over_stronger_fpga_evidence():
+    candidate = profile()
+    candidate.user_id = "cuty-candidate"
+    candidate.projects_json.append(deepcopy(CUTY_PROJECT))
+    current_job = job(
+        "FPGA RTL Design Intern",
+        "Design and verify Verilog RTL on FPGA using digital logic, testbenches, simulation, and Intel MAX 10.",
+        "FPGA / Digital Design",
+    )
+    current_job.owner_user_id = candidate.user_id
+
+    content = generate_local_content(current_job, candidate)
+
+    assert content.projects[0].name == "Intel MAX 10 Robotic Arm Controller"
+    assert CUTY_PROJECT["name"] not in {item.name for item in content.projects[:2]}
 
 
 def maps_job(description: str | None = None) -> SimpleNamespace:
