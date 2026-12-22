@@ -6,6 +6,12 @@ EXPECTED = "20261112_40"
 
 
 def main() -> int:
+    # app.db.session has a local SQLite fallback for development. A missing or
+    # misconfigured GitHub secret must never make this command appear to have
+    # preflighted Neon, so require PostgreSQL before inspecting anything.
+    if engine.dialect.name != "postgresql":
+        raise SystemExit("DATABASE_URL must target PostgreSQL/Neon; refusing a local SQLite preflight")
+
     inspector = inspect(engine)
     if "alembic_version" not in inspector.get_table_names():
         raise SystemExit("No Alembic revision exists; refusing historical initialization")
