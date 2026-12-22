@@ -37,6 +37,7 @@ from app.models import (
     ExternalAIAudit,
     Job,
     JobAnalysis,
+    PublicOpportunity,
     KospieProfile,
     Notification,
     UserProfile,
@@ -75,6 +76,7 @@ from app.schemas.api import (
     ExternalAIAuditRead,
     JobPage,
     JobRead,
+    PublicOpportunityPage,
     JobURLImportRequest,
     JobURLImportResponse,
     JobLifecycleActionRead,
@@ -2034,6 +2036,62 @@ def extension_application_portfolio_pdf(
         content=pdf,
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/public-opportunities", response_model=PublicOpportunityPage)
+def list_public_opportunities(
+    q: str | None = Query(default=None, max_length=200),
+    category: Literal["job", "research"] | None = Query(default=None),
+    country: str | None = Query(default=None, max_length=120),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=100),
+    _user_id: str = Depends(require_private_api),
+    db: Session = Depends(get_db),
+) -> PublicOpportunityPage:
+    """Read shared public postings without exposing candidate-owned records."""
+    filters = []
+    if category:
+        filters.append(PublicOpportunity.category == category)
+    if country:
+        filters.append(PublicOpportunity.country.ilike(f"%{country.strip()}%"))
+    if q and q.strip():
+        needle = f"%{q.strip()}%"
+        filters.append(or_(
+            PublicOpportunity.company.ilike(needle),
+            PublicOpportunity.title.ilike(needle),
+            PublicOpportunity.description.ilike(needle),
+            PublicOpportunity.location.ilike(needle),
+        ))
+    total = db.scalar(select(func.count()).select_from(PublicOpportunity).where(*filters)) or 0
+    rows = list(db.scalars(
+        select(PublicOpportunity)
+        .where(*filters)
+        .order_by(PublicOpportunity.company, PublicOpportunity.title, PublicOpportunity.id)
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    ))
+    return PublicOpportunityPage(
+        items=[{
+            "source_key": row.source_key,
+            "external_key": row.external_key,
+            "company": row.company,
+            "title": row.title,
+            "description": row.description,
+            "location": row.location,
+            "country": row.country,
+            "category": row.category,
+            "official_url": row.official_url,
+            "posted_date": row.posted_date,
+            "deadline": row.deadline,
+            "status": row.status,
+            "evidence_source": row.evidence_source,
+            "evidence_url": row.evidence_url,
+            "evidence_checked_at": row.evidence_checked_at,
+        } for row in rows],
+        total=total,
+        page=page,
+        page_size=page_size,
     )
 
 

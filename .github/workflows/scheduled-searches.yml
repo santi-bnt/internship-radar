@@ -1,95 +1,55 @@
-name: Internship Radar scheduled searches
+﻿name: Public opportunity automation
 
 on:
   schedule:
-    - cron: "15 */6 * * *"
-    - cron: "30 3 * * *"
-    - cron: "30 9 * * *"
-    - cron: "30 15 * * *"
+    - cron: "17 */6 * * *"
+    - cron: "31 3 * * *"
+    - cron: "47 9 * * *"
   workflow_dispatch:
     inputs:
       task:
-        description: Search task to run
+        description: Bounded automation task
         required: true
-        default: general
+        default: high_priority
         type: choice
         options:
           - high_priority
           - general
           - verification
-          - expire_deadlines
-          - gdl_remote
-          - prepare_only
-          - google_import
-          - priority_import
-          - force_apply_import
-          - restore_five_rings
+          - catalog_sync
 
 permissions:
   contents: read
 
 concurrency:
-  group: internship-radar-database-search
+  group: internship-radar-neon-automation
   cancel-in-progress: false
 
 jobs:
-  search:
-    if: ${{ vars.ENABLE_PUBLIC_AUTOMATION == 'true' }}
+  automate:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: backend
     env:
       DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      AUTOMATION_USER_ID: ${{ secrets.AUTOMATION_USER_ID }}
+      PRIMARY_USER_ID: ${{ secrets.PRIMARY_USER_ID }}
       SCHEDULER_ENABLED: "false"
       SEARCH_SCHEDULER_ENABLED: "false"
-      EMAIL_ENABLED: "true"
-      EMAIL_PROVIDER: smtp
-      EMAIL_RECIPIENT: ${{ secrets.NOTIFICATION_EMAIL }}
-      NOTIFICATION_EMAIL: ${{ secrets.NOTIFICATION_EMAIL }}
-      RESUME_EMAIL: ${{ secrets.RESUME_EMAIL }}
-      SMTP_HOST: smtp.gmail.com
-      SMTP_PORT: "587"
-      SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
-      SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
-      SMTP_USE_TLS: "true"
-      SMTP_FROM_NAME: Internship Radar
-      SMTP_FROM_EMAIL: ${{ secrets.SMTP_FROM_EMAIL }}
-      EMAIL_PRIORITY_ALERTS: "true"
-      EMAIL_DAILY_DIGEST: "false"
-      EMAIL_DEADLINE_ALERTS: "false"
-      EMAIL_FOLLOW_UP_ALERTS: "false"
-      EMAIL_STATUS_CHANGE_ALERTS: "false"
-      USER_TIMEZONE: America/Mexico_City
-      PRIMARY_USER_ID: ${{ secrets.PRIMARY_USER_ID }}
+      EMAIL_ENABLED: "false"
+      DEMO_FEED_ENABLED: "false"
     steps:
-      - name: Check out main
-        uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: backend/requirements.txt
-
       - name: Install backend dependencies
-        run: pip install -r requirements.txt
-
-      - name: Prepare database
-        id: prepare_database
-        if: inputs.task != 'prepare_only' && inputs.task != 'google_import' && inputs.task != 'priority_import' && inputs.task != 'force_apply_import' && inputs.task != 'restore_five_rings'
-        run: python -m app.jobs.prepare_database
-
-      - name: Apply schema migration without searches or profile seeding
-        id: schema_migration
-        if: inputs.task == 'prepare_only'
-        run: |
-          python -m alembic upgrade head
-          python -c "from app.jobs.prepare_database import _verify_model_schema; _verify_model_schema(); print('Model schema verified.')"
-
-      - name: Select scheduled task
+        run: python -m pip install -r requirements.txt
+      - name: Select bounded task
         id: selected
         shell: bash
         run: |
@@ -97,79 +57,28 @@ jobs:
             task="${{ inputs.task }}"
           else
             case "${{ github.event.schedule }}" in
-              "15 */6 * * *") task="high_priority" ;;
-              "30 3 * * *") task="general" ;;
-              "30 9 * * *") task="verification" ;;
-              "30 15 * * *") task="expire_deadlines" ;;
+              "17 */6 * * *") task="high_priority" ;;
+              "31 3 * * *") task="general" ;;
+              "47 9 * * *") task="verification" ;;
               *) echo "Unknown schedule"; exit 1 ;;
             esac
           fi
           echo "task=$task" >> "$GITHUB_OUTPUT"
-
-      - name: Run high-priority search
-        id: high_priority
+      - name: Validate schema and idempotently provision neutral automation identity
+        if: steps.selected.outputs.task != 'catalog_sync'
+        run: python -m scripts.ensure_automation_identity
+      - name: Import allowlisted public catalog
+        if: steps.selected.outputs.task == 'catalog_sync' || steps.selected.outputs.task == 'general'
+        run: python -m scripts.import_public_opportunities public_opportunities.json
+      - name: Run high-priority discovery
         if: steps.selected.outputs.task == 'high_priority'
         run: python -m app.jobs.search_high_priority
-
-      - name: Import Santiago's verified Force Apply Now postings
-        id: force_apply_import
-        if: steps.selected.outputs.task == 'force_apply_import'
-        run: python -m app.jobs.import_santiago_force_apply --apply
-
-      - name: Run general search
-        id: general_search
+      - name: Run general discovery
         if: steps.selected.outputs.task == 'general'
         run: python -m app.jobs.search_general
-
-      - name: Verify active jobs
-        id: verification
+      - name: Revalidate service-owned opportunities
         if: steps.selected.outputs.task == 'verification'
         run: python -m app.jobs.verify_active_jobs
-
-      - name: Expire past deadlines
-        id: expire_deadlines
-        if: steps.selected.outputs.task == 'expire_deadlines'
-        run: python -m app.jobs.expire_deadlines
-
-      - name: Run Guadalajara / Mexico-remote audit
-        id: gdl_remote
-        if: steps.selected.outputs.task == 'gdl_remote'
-        run: python -m app.jobs.search_gdl_remote
-
-      - name: Import verified Google internships for the primary candidate only
-        id: google_import
-        if: steps.selected.outputs.task == 'google_import' || steps.selected.outputs.task == 'general'
-        run: python -m app.jobs.import_google --apply --all-users
-
-      - name: Import candidate-requested official priority postings
-        id: priority_import
-        if: steps.selected.outputs.task == 'priority_import'
-        run: python -m app.jobs.import_priority_jobs --apply
-
-      - name: Restore the requested Five Rings official requisition
-        id: restore_five_rings
-        if: steps.selected.outputs.task == 'restore_five_rings'
-        run: python -m app.jobs.restore_five_rings --apply
-
-      - name: Summarize scheduled search groups
-        if: always()
-        shell: bash
-        run: |
-          {
-            echo "## Scheduled search summary"
-            echo "Selected task: \`${{ steps.selected.outputs.task || 'unknown' }}\`"
-            echo ""
-            echo "| Group | Result |"
-            echo "| --- | --- |"
-            echo "| Database preparation | \`${{ steps.prepare_database.outcome || 'skipped' }}\` |"
-            echo "| Schema migration | \`${{ steps.schema_migration.outcome || 'skipped' }}\` |"
-            echo "| High-priority search | \`${{ steps.high_priority.outcome || 'skipped' }}\` |"
-            echo "| General search | \`${{ steps.general_search.outcome || 'skipped' }}\` |"
-            echo "| Active-job verification | \`${{ steps.verification.outcome || 'skipped' }}\` |"
-            echo "| Deadline expiration | \`${{ steps.expire_deadlines.outcome || 'skipped' }}\` |"
-            echo "| Guadalajara / Mexico-remote audit | \`${{ steps.gdl_remote.outcome || 'skipped' }}\` |"
-            echo "| Google Careers import | \`${{ steps.google_import.outcome || 'skipped' }}\` |"
-            echo "| Priority postings import | \`${{ steps.priority_import.outcome || 'skipped' }}\` |"
-            echo "| Force Apply postings import | \`${{ steps.force_apply_import.outcome || 'skipped' }}\` |"
-            echo "| Five Rings restore | \`${{ steps.restore_five_rings.outcome || 'skipped' }}\` |"
-          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Sync only service-owned allowlisted fields to the shared catalog
+        if: steps.selected.outputs.task != 'catalog_sync'
+        run: python -m scripts.sync_automation_jobs_to_public_catalog

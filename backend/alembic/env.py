@@ -9,8 +9,11 @@ from app.db.session import Base
 from app import models  # noqa: F401
 
 config = context.config
+# The INI value is a local development placeholder. Always use the validated
+# application setting (DATABASE_URL in Actions/production) so migrations never
+# silently target the placeholder database.
 database_url = normalize_database_url(settings.database_url)
-config.set_main_option("sqlalchemy.url", database_url)
+config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
 if config.config_file_name:
     fileConfig(config.config_file_name)
 target_metadata = Base.metadata
@@ -23,6 +26,13 @@ def run_migrations_offline() -> None:
 
 
 def run_migrations_online() -> None:
+    supplied_connection = config.attributes.get("connection")
+    if supplied_connection is not None:
+        context.configure(connection=supplied_connection, target_metadata=target_metadata)
+        with context.begin_transaction():
+            context.run_migrations()
+        return
+
     connectable = engine_from_config(
         config.get_section(config.config_ini_section),
         prefix="sqlalchemy.",
