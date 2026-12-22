@@ -806,6 +806,12 @@ it fails closed if that identity or its existing profile/source configuration is
 missing. The workflow never calls `init_db()`, seeds a profile, uses the primary
 account as a fallback, sends email, or runs personal import tools.
 
+The public automation workflow currently has no scheduled trigger. Every
+database-writing dispatch requires `confirm_write=yes`. Existing candidate-
+specific manual tasks remain available behind that same confirmation; the
+legacy `prepare_only` task was moved to the separately guarded migration
+workflow, which requires a passing preflight and explicit backup confirmation.
+
 The checked-in `backend/public_opportunities.json` is an allowlisted, sanitized
 catalog exported from the isolated review database. Its current checked-in
 snapshot has 1,412 rows (1,224 Industry, 187 Research, 1 AI fellowship) from
@@ -829,7 +835,7 @@ GitHub Actions repository configuration:
   deny-list comparison to reject accidental equality with `AUTOMATION_USER_ID`.
 
 Before enabling Actions, verify Neon is the intended database, that its Alembic
-revision is `20261112_40`, and that the Neon role has schema creation permission
+revision is `20261104_33`, and that the Neon role has schema creation permission
 for the one-time migration. The migration workflow is manual only; it must not
 run until those checks pass. After the migration, the scheduled workflow checks
 the public table shape and requires `SELECT`, `INSERT`, and `UPDATE` only on

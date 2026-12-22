@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       task:
-        description: Bounded automation task
+        description: Select a public or legacy manual task
         required: true
         default: high_priority
         type: choice
@@ -13,6 +13,20 @@ on:
           - general
           - verification
           - catalog_sync
+          - expire_deadlines
+          - gdl_remote
+          - google_import
+          - priority_import
+          - force_apply_import
+          - restore_five_rings
+      confirm_write:
+        description: Required confirmation before any database-writing task
+        required: true
+        default: no
+        type: choice
+        options:
+          - no
+          - yes
 
 permissions:
   contents: read
@@ -23,6 +37,7 @@ concurrency:
 
 jobs:
   automate:
+    if: inputs.confirm_write == 'yes' && contains(fromJSON('["high_priority","general","verification","catalog_sync"]'), inputs.task)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -78,3 +93,63 @@ jobs:
       - name: Sync only service-owned allowlisted fields to the shared catalog
         if: steps.selected.outputs.task != 'catalog_sync'
         run: python -m scripts.sync_automation_jobs_to_public_catalog
+
+  legacy_manual:
+    if: inputs.confirm_write == 'yes' && contains(fromJSON('["expire_deadlines","gdl_remote","google_import","priority_import","force_apply_import","restore_five_rings"]'), inputs.task)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      PRIMARY_USER_ID: ${{ secrets.PRIMARY_USER_ID }}
+      RESUME_EMAIL: ${{ secrets.RESUME_EMAIL }}
+      SCHEDULER_ENABLED: "false"
+      SEARCH_SCHEDULER_ENABLED: "false"
+      EMAIL_ENABLED: "true"
+      EMAIL_PROVIDER: smtp
+      EMAIL_RECIPIENT: ${{ secrets.NOTIFICATION_EMAIL }}
+      NOTIFICATION_EMAIL: ${{ secrets.NOTIFICATION_EMAIL }}
+      SMTP_HOST: smtp.gmail.com
+      SMTP_PORT: "587"
+      SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+      SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+      SMTP_USE_TLS: "true"
+      SMTP_FROM_NAME: Internship Radar
+      SMTP_FROM_EMAIL: ${{ secrets.SMTP_FROM_EMAIL }}
+      EMAIL_PRIORITY_ALERTS: "true"
+      EMAIL_DAILY_DIGEST: "false"
+      EMAIL_DEADLINE_ALERTS: "false"
+      EMAIL_FOLLOW_UP_ALERTS: "false"
+      EMAIL_STATUS_CHANGE_ALERTS: "false"
+      USER_TIMEZONE: America/Mexico_City
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Install backend dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Verify the existing schema without initializing or migrating it
+        run: python -c "from app.jobs.prepare_database import _verify_model_schema; _verify_model_schema()"
+      - name: Expire deadlines
+        if: inputs.task == 'expire_deadlines'
+        run: python -m app.jobs.expire_deadlines
+      - name: Run Guadalajara and Mexico remote audit
+        if: inputs.task == 'gdl_remote'
+        run: python -m app.jobs.search_gdl_remote
+      - name: Import verified Google internships
+        if: inputs.task == 'google_import'
+        run: python -m app.jobs.import_google --apply --all-users
+      - name: Import candidate-requested priority postings
+        if: inputs.task == 'priority_import'
+        run: python -m app.jobs.import_priority_jobs --apply
+      - name: Import verified Force Apply Now postings
+        if: inputs.task == 'force_apply_import'
+        run: python -m app.jobs.import_santiago_force_apply --apply
+      - name: Restore the requested Five Rings requisition
+        if: inputs.task == 'restore_five_rings'
+        run: python -m app.jobs.restore_five_rings --apply

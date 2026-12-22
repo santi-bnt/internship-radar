@@ -2,7 +2,7 @@
 
 from app.db.session import engine
 
-EXPECTED = "20261112_40"
+EXPECTED = "20261104_33"
 
 
 def main() -> int:
