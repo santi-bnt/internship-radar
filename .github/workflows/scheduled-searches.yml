@@ -1,10 +1,6 @@
 ﻿name: Public opportunity automation
 
 on:
-  schedule:
-    - cron: "17 */6 * * *"
-    - cron: "31 3 * * *"
-    - cron: "47 9 * * *"
   workflow_dispatch:
     inputs:
       task:

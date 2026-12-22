@@ -796,9 +796,11 @@ Fetched HTML is converted to text and never executed. Source terms, robots polic
   user's computer.
 - **GitHub:** pushes to `main` trigger Render and Vercel deployments.
 
-The repository contains `.github/workflows/scheduled-searches.yml`. It runs four
-high-priority discovery batches per day, one general discovery batch daily, and
-one daily revalidation batch (all UTC). GitHub Actions concurrency prevents
+The repository contains `.github/workflows/scheduled-searches.yml`. Its
+scheduled trigger is paused until the production schema and catalog import have
+been verified; manual dispatch remains available for controlled setup. Once
+enabled, it runs four high-priority discovery batches per day, one general
+discovery batch daily, and one daily revalidation batch (all UTC). GitHub Actions concurrency prevents
 workflow overlap, and the application requires a separate `AUTOMATION_USER_ID`;
 it fails closed if that identity or its existing profile/source configuration is
 missing. The workflow never calls `init_db()`, seeds a profile, uses the primary
