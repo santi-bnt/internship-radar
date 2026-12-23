@@ -69,6 +69,7 @@ class Settings(BaseSettings):
     internal_api_secret: str = ""
     user_identity_signing_secret: str = ""
     primary_user_id: str = ""
+    automation_user_id: str = ""
     authorized_user_emails: str = ""
     candidate_account_ids: str = ""
     resume_email: str = "resume@example.com"
@@ -102,6 +103,10 @@ class Settings(BaseSettings):
     @property
     def effective_primary_user_id(self) -> str:
         return self.primary_user_id.strip() or "primary-user"
+
+    @property
+    def effective_automation_user_id(self) -> str:
+        return self.automation_user_id.strip()
 
     model_config = SettingsConfigDict(
         env_file=(BACKEND_DIR.parent / ".env", BACKEND_DIR / ".env"),

@@ -11,6 +11,7 @@ import {
   ShieldCheck,
   Send,
   UserRound,
+  Search,
 } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
@@ -22,6 +23,7 @@ const links = [
   { href: "/", label: "Dashboard", icon: LayoutDashboard },
   { href: "/jobs", label: "Jobs", icon: BriefcaseBusiness },
   { href: "/opportunities", label: "Opportunities", icon: Radar },
+  { href: "/catalog", label: "Public Catalog", icon: Search },
   { href: "/applications", label: "Applications", icon: Send },
   { href: "/resume-studio", label: "Resume Studio", icon: FileText },
   { href: "/talent-communities", label: "Talent Communities", icon: Building2 },

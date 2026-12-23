@@ -9,7 +9,7 @@ from sqlalchemy import delete, select, text
 from sqlalchemy.orm import Session, joinedload
 
 from app.core.config import settings
-from app.db.init_db import init_db
+from app.db.startup import prepare_database_for_runtime, verify_migrated_database_for_automation
 from app.db.session import SessionLocal
 from app.jobs.refresh import refresh_all_sources, revalidate_existing_jobs
 from app.models import Job, SearchRun, SearchRunJob, TargetCompany
@@ -157,11 +157,14 @@ def _store_search_results(
 
 
 async def execute_search_run(run_id: int) -> None:
-    init_db()
     with SessionLocal() as db:
         run = db.get(SearchRun, run_id)
         if not run or run.status not in RUNNING_STATUSES:
             return
+        if run.trigger in {"cron", "scheduler", "github-actions"}:
+            verify_migrated_database_for_automation()
+        else:
+            prepare_database_for_runtime()
         db.info["owner_user_id"] = run.owner_user_id
         run.status = "running"
         run.progress_status = "Searching official sources"
@@ -220,7 +223,7 @@ async def execute_search_run(run_id: int) -> None:
                     }
                     db.commit()
 
-                db.info["respect_discovery_cadence"] = run.trigger in {"scheduler", "cron"}
+                db.info["respect_discovery_cadence"] = run.trigger in {"scheduler", "cron", "github-actions"}
                 summary = (
                     await refresh_all_sources(
                         db,
@@ -313,11 +316,17 @@ async def execute_search_run(run_id: int) -> None:
 
 
 async def run_managed_search(search_type: str, trigger: str = "cron") -> SearchRun | None:
-    init_db()
+    if trigger in {"cron", "scheduler", "github-actions"}:
+        verify_migrated_database_for_automation()
+    else:
+        prepare_database_for_runtime()
+    service_owner = settings.effective_automation_user_id if trigger in {"cron", "scheduler", "github-actions"} else settings.effective_primary_user_id
+    if not service_owner:
+        raise RuntimeError("Scheduled searches require a dedicated AUTOMATION_USER_ID; refusing to use a personal account")
     with SessionLocal() as db:
         run = create_search_run(
             db, search_type=search_type, trigger=trigger,
-            owner_user_id=settings.effective_primary_user_id,
+            owner_user_id=service_owner,
         )
         run_id = run.id if run else None
     if run_id is None:

@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from sqlalchemy import select
 
 from app.core.config import settings
-from app.db.init_db import init_db
+from app.db.startup import prepare_database_for_runtime, verify_migrated_database_for_automation
 from app.db.session import SessionLocal
 from app.models import CompanySource, Job
 from app.services.source_catalog import source_hours
@@ -199,13 +199,19 @@ async def run_discovery_group(group: str, trigger: str = "scheduler") -> dict[st
     """Run one due group through refresh_all_sources; never all sources at once."""
     if group not in DISCOVERY_GROUPS:
         raise ValueError(f"Unknown discovery group: {group}")
+    service_owner = settings.effective_automation_user_id if trigger in {"scheduler", "github-actions"} else settings.effective_primary_user_id
+    if not service_owner:
+        raise RuntimeError("Scheduled discovery requires a dedicated AUTOMATION_USER_ID")
     from app.jobs.refresh import refresh_all_sources
 
-    init_db()
+    if trigger in {"scheduler", "github-actions"}:
+        verify_migrated_database_for_automation()
+    else:
+        prepare_database_for_runtime()
     now = datetime.now(timezone.utc)
     with SessionLocal() as db:
-        db.info["owner_user_id"] = settings.effective_primary_user_id
-        sources = list(db.scalars(select(CompanySource).where(CompanySource.enabled.is_(True))))
+        db.info["owner_user_id"] = service_owner
+        sources = list(db.scalars(select(CompanySource).where(CompanySource.owner_user_id == service_owner, CompanySource.enabled.is_(True))))
         selected = select_group_sources(sources, group, now=now)
         # Reserve selected records so overlapping scheduler invocations cannot
         # enqueue the same source before this group completes.
@@ -224,7 +230,7 @@ async def run_discovery_group(group: str, trigger: str = "scheduler") -> dict[st
     # configurable small worker pool.
     async with _GLOBAL_SEMAPHORE:
         with SessionLocal() as db:
-            db.info["owner_user_id"] = settings.effective_primary_user_id
+            db.info["owner_user_id"] = service_owner
             summary = await refresh_all_sources(db, source_ids=source_ids, send_notifications=False)
     return {"group": group, "queued": len(source_ids), **summary}
 

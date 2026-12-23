@@ -1,5 +1,5 @@
 from app.models.opportunities import OpportunityTracking
-from app.models.discovery import OpportunitySourceObservation, OpportunityDiscoveryState, JobDescriptionSnapshot
+from app.models.public_catalog import PublicOpportunity
 from app.models.entities import (
     AIDecisionLog,
     AIUserSettings,
@@ -30,6 +30,8 @@ from app.models.entities import (
 )
 
 __all__ = [
+    "OpportunityTracking",
+    "PublicOpportunity",
     "AIDecisionLog",
     "AIUserSettings",
     "CompanyTalentProfile",
@@ -57,3 +59,5 @@ __all__ = [
     "SearchRunJob",
     "UserApprovedMapping",
 ]
+
+from app.models.discovery import OpportunitySourceObservation, OpportunityDiscoveryState, JobDescriptionSnapshot

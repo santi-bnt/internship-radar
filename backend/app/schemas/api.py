@@ -258,6 +258,31 @@ class JobPage(BaseModel):
     page_size: int
 
 
+class PublicOpportunityRead(BaseModel):
+    source_key: str
+    external_key: str
+    company: str
+    title: str
+    description: str
+    location: str
+    country: str
+    category: str
+    official_url: str
+    posted_date: date | None
+    deadline: date | None
+    status: str
+    evidence_source: str
+    evidence_url: str
+    evidence_checked_at: datetime | None
+
+
+class PublicOpportunityPage(BaseModel):
+    items: list[PublicOpportunityRead]
+    total: int
+    page: int
+    page_size: int
+
+
 class JobBrief(ORMModel):
     id: int
     company: str

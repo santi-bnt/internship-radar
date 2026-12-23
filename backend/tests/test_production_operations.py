@@ -130,7 +130,7 @@ def test_verification_run_rechecks_existing_jobs_without_running_discovery(monke
     assert calls == {"revalidation": 1, "owner_user_id": "candidate-1"}
 
 
-def test_managed_search_uses_configured_primary_user(monkeypatch):
+def test_managed_search_uses_dedicated_automation_user(monkeypatch):
     captured = {}
 
     async def fake_execute(run_id):
@@ -142,7 +142,8 @@ def test_managed_search_uses_configured_primary_user(monkeypatch):
             run.completed_at = datetime.now(timezone.utc)
             db.commit()
 
-    monkeypatch.setattr("app.services.search_runs.init_db", lambda: None)
+    monkeypatch.setattr("app.services.search_runs.verify_migrated_database_for_automation", lambda: True)
+    monkeypatch.setattr(settings, "automation_user_id", "automation-service")
     monkeypatch.setattr("app.services.search_runs.execute_search_run", fake_execute)
     with SessionLocal() as db:
         db.query(SearchRun).delete()
@@ -151,7 +152,7 @@ def test_managed_search_uses_configured_primary_user(monkeypatch):
     result = asyncio.run(run_managed_search("high_priority", "cron"))
 
     assert result is not None
-    assert captured["owner_user_id"] == settings.effective_primary_user_id
+    assert captured["owner_user_id"] == "automation-service"
 
 
 def test_stats_uses_last_completed_search_run():

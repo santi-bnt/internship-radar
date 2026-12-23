@@ -1,4 +1,4 @@
-# Internship Radar
+﻿# Internship Radar
 
 > Public showcase and reusable source code. Candidate data is fictional. This release contains no production database, personal CVs, account credentials, real certification identifiers or private candidate provisioning data.
 
@@ -104,13 +104,13 @@ The application flow is deliberately user-controlled:
 
 1. Open an active job with a secure official application URL.
 2. Select **Apply with Assistant**.
-3. Internship Radar verifies eligibility, selects or generates the job-specific Recommended Resume, ranks two or three matching verified projects, ranks 8–20 verified skills, and shows each relevance reason in Application Readiness. The user can remove projects or skills before continuing.
+3. Internship Radar verifies eligibility, selects or generates the job-specific Recommended Resume, ranks two or three matching verified projects, ranks 8â€“20 verified skills, and shows each relevance reason in Application Readiness. The user can remove projects or skills before continuing.
 4. **Start Application** creates a database-backed Application Session and a revocable token valid for at most 30 minutes.
 5. The web app passes only that scoped token, the session ID, and the public BFF URL to the locally installed extension.
 6. On first use for an origin, the side panel asks permission for that career portal only. **Fill This Page** enters the reviewed session snapshot, attaches the exact prepared PDFs where browser security permits, and adds structured skills/languages individually where supported. Academic projects placed in a required Work Experience field are explicitly labeled as non-professional project work.
 7. Exact recognized work-authorization, sponsorship, citizenship, source, and seasonal-availability questions may reuse current confirmed profile answers under `AUTO_FILL_REVIEW_REQUIRED`; ambiguous or new legal questions remain pending or manual.
 8. **Review Fields** shows all reused legal and eligibility answers together, then compares the visible page with the immutable session snapshots and reports wrong dates, email, location, resume/portfolio version, duplicate address, unverified skills, or misleading project employment.
-9. On every portal's Review page—or any assessment—the assistant stops. It never presses Submit, Apply, Complete Application, Certify and Submit, or Send Application.
+9. On every portal's Review pageâ€”or any assessmentâ€”the assistant stops. It never presses Submit, Apply, Complete Application, Certify and Submit, or Send Application.
 10. After the user submits manually and the portal displays a recognizable confirmation, the side panel asks the user to **Confirm Applied**. Only then does Internship Radar move the job to Applied and bind the exact CV version to its history.
 
 Field policies are enforced in both the adapter and API workflow:
@@ -457,7 +457,7 @@ page, and records `verified_from_source` separately. Until that succeeds, work
 eligibility remains `UNKNOWN` and the job cannot become an automatic eligible
 recommendation.
 
-Mexico, Guadalajara, Zapopan, Tlaquepaque, Mexico City, Monterrey, Querétaro,
+Mexico, Guadalajara, Zapopan, Tlaquepaque, Mexico City, Monterrey, QuerÃ©taro,
 Tijuana, remote Mexico, remote LATAM, and global remote listings are processed
 first within each community source. Remote U.S.-only roles still pass through the
 normal work-authorization gate and are not treated as Mexico-compatible.
@@ -572,9 +572,9 @@ target-company match can never override an explicit hard blocker.
 
 ### Work authorization and university eligibility
 
-The verified student profile is based at Tecnológico de Monterrey in Mexico. Jobs in Mexico, the United States, Canada, and remote roles can be evaluated.
+The verified student profile is based at TecnolÃ³gico de Monterrey in Mexico. Jobs in Mexico, the United States, Canada, and remote roles can be evaluated.
 
-Generic requirements such as “currently enrolled at an accredited university” are accepted. Requirements limited to a specific country, institution, participating-university list, or approved co-op program are treated as hard blockers.
+Generic requirements such as â€œcurrently enrolled at an accredited universityâ€ are accepted. Requirements limited to a specific country, institution, participating-university list, or approved co-op program are treated as hard blockers.
 
 University eligibility and work authorization are always evaluated independently.
 
@@ -796,36 +796,65 @@ Fetched HTML is converted to text and never executed. Source terms, robots polic
   user's computer.
 - **GitHub:** pushes to `main` trigger Render and Vercel deployments.
 
-The repository root contains a free `render.yaml` with one web service. The
-workflow `.github/workflows/scheduled-searches.yml` runs these UTC schedules:
+The repository contains `.github/workflows/scheduled-searches.yml`. Its
+scheduled trigger is paused until the production schema and catalog import have
+been verified; manual dispatch remains available for controlled setup. Once
+enabled, it runs four high-priority discovery batches per day, one general
+discovery batch daily, and one daily revalidation batch (all UTC). GitHub Actions concurrency prevents
+workflow overlap, and the application requires a separate `AUTOMATION_USER_ID`;
+it fails closed if that identity or its existing profile/source configuration is
+missing. The workflow never calls `init_db()`, seeds a profile, uses the primary
+account as a fallback, sends email, or runs personal import tools.
 
-| Job | UTC schedule | Command |
-| --- | --- | --- |
-| High-frequency discovery (all enabled sources) | `15 */6 * * *` | `python -m app.jobs.search_high_priority` |
-| General discovery | `30 11 * * *` | `python -m app.jobs.search_general` |
-| Active-job verification | `0 12 * * *` | `python -m app.jobs.verify_active_jobs` |
-| Deadline expiration | `15 12 * * *` | `python -m app.jobs.expire_deadlines` |
+The public automation workflow currently has no scheduled trigger. Every
+database-writing dispatch requires `confirm_write=yes`. Existing candidate-
+specific manual tasks remain available behind that same confirmation; the
+legacy `prepare_only` task was moved to the separately guarded migration
+workflow, which requires a passing preflight and explicit backup confirmation.
 
-All workflow runs share Neon PostgreSQL and use a database-level lock, so
-overlapping searches are skipped safely. GitHub Actions schedules use UTC and
-can also be started manually from the Actions tab.
+The checked-in `backend/public_opportunities.json` is an allowlisted, sanitized
+catalog exported from the isolated review database. Its current checked-in
+snapshot has 1,412 rows (1,224 Industry, 187 Research, 1 AI fellowship) from
+1,418 source/external/URL identity groups. Six unique groups (11 source rows)
+were excluded for unsafe URLs or private-source markers. The loader writes only to
+`public_opportunities`, a table with no owner column or foreign keys to personal
+tables. Import validates columns, unique identity, privacy markers, URL safety,
+role privileges, and payload hashes before its transaction. It uses
+`ON CONFLICT` and is idempotent. Records with no safe HTTPS URL are excluded;
+contact details in descriptions are redacted. Re-export and review the catalog
+before changing it.
 
-Scheduled jobs are a separate service identity: they run backend commands
-directly with the protected Neon `DATABASE_URL` and `PRIMARY_USER_ID`. They do
-not use Google cookies, Auth.js sessions, BFF user tokens, or browser headers.
+GitHub Actions repository configuration:
 
-### Create free PostgreSQL on Neon
+- Secret `DATABASE_URL`: Neon PostgreSQL URL using SSL (pooled URL is suitable).
+- Secret `AUTOMATION_USER_ID`: a dedicated, non-personal service identity that
+  is distinct from the primary account. The workflow creates only a neutral
+  service profile and source configuration under that identity; it never uses
+  the primary account as a fallback.
+- Secret `PRIMARY_USER_ID`: the stable personal owner ID, used only as a
+  deny-list comparison to reject accidental equality with `AUTOMATION_USER_ID`.
 
-1. Create a free project at Neon.
-2. Open **Connect**, enable the pooled connection option, and copy the connection
-   string.
-3. In GitHub, open **Settings > Secrets and variables > Actions**.
-4. Create the repository secret `DATABASE_URL` with that connection string.
-5. Use the same value for `DATABASE_URL` in Render.
+Before enabling Actions, verify Neon is the intended database, that its Alembic
+revision is `20261104_33`, and that the Neon role has schema creation permission
+for the one-time migration. The migration workflow is manual only; it must not
+run until those checks pass. After the migration, the scheduled workflow checks
+the public table shape and requires `SELECT`, `INSERT`, and `UPDATE` only on
+that catalog table before importing. If the live schema is at another revision,
+stop and reconcile it separately; do not stamp or run the full historical chain
+blindly.
 
-Never commit the Neon connection string. Internship Radar normalizes a standard
-`postgresql://` URL to the Psycopg SQLAlchemy driver automatically.
-
+From **Actions > Public opportunity automation > Run workflow**, choose
+`catalog_sync` to execute the first idempotent import. Then enable scheduled
+runs. The schedule is six runs per day at most (four priority batches plus
+one general and one verification), with a 10-minute job timeout and no Render
+scheduler. The scheduled ceiling is 1,860 standard Linux runner minutes in a
+31-day month. GitHub Free currently includes $12 of Actions compute, equivalent
+to about 2,000 minutes on a standard Linux runner; other workflows and manual
+runs share that allowance. Neon Free currently includes 100 CU-hours, 1 GB
+Postgres storage per project, and 5 GB monthly egress. Check the account's
+actual usage and billing settings before activation; these limits can change.
+Keep `SCHEDULER_ENABLED=false` and
+`SEARCH_SCHEDULER_ENABLED=false` on Render while Actions owns automation.
 ### Deploy the free backend on Render
 
 1. Push the repository to GitHub.
@@ -836,8 +865,8 @@ Never commit the Neon connection string. Internship Radar normalizes a standard
 6. Use the generated Web Service URL for `FASTAPI_INTERNAL_URL` in Vercel.
 7. Set `FRONTEND_URL` and `APP_BASE_URL` to the final Vercel production URL.
 8. Database migrations run through `.github/workflows/database-migrations.yml`
-   whenever migration or model files reach `main`. The web process stays
-   read-only during startup so a migration cannot delay Render's health check.
+   only after manually confirming the documented schema and permission
+   preconditions. The workflow has no push trigger; startup remains read-only.
 9. Open `https://YOUR-API.onrender.com/health`; the first free-tier request can
    take about a minute while the service wakes.
 
@@ -880,13 +909,9 @@ SEARCH_SCHEDULER_ENABLED=false       GitHub Actions owns scheduled searches
 GitHub Actions repository secrets:
 
 ```text
-DATABASE_URL                         same Neon pooled PostgreSQL URL
-PRIMARY_USER_ID                      same stable internal identifier
-NOTIFICATION_EMAIL                   alert destination
-RESUME_EMAIL                         professional CV address
-SMTP_USERNAME                        SMTP account
-SMTP_PASSWORD                        SMTP application password
-SMTP_FROM_EMAIL                      verified sender address
+DATABASE_URL                         Neon PostgreSQL URL
+AUTOMATION_USER_ID                   dedicated non-personal service identity
+PRIMARY_USER_ID                      personal ID, comparison only
 ```
 
 Vercel frontend:
