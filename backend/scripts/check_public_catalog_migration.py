@@ -5,6 +5,11 @@ from app.db.session import engine
 EXPECTED = "20261104_33"
 
 
+def require_expected_revision(revisions: list[str]) -> None:
+    if revisions != [EXPECTED]:
+        raise SystemExit(f"Expected exactly revision {EXPECTED}; refusing migration")
+
+
 def main() -> int:
     # app.db.session has a local SQLite fallback for development. A missing or
     # misconfigured GitHub secret must never make this command appear to have
@@ -17,8 +22,7 @@ def main() -> int:
         raise SystemExit("No Alembic revision exists; refusing historical initialization")
     with engine.connect() as connection:
         revisions = connection.execute(text("SELECT version_num FROM alembic_version")).scalars().all()
-    if revisions != [EXPECTED]:
-        raise SystemExit(f"Expected exactly revision {EXPECTED}; refusing migration")
+    require_expected_revision(revisions)
     if "public_opportunities" in inspector.get_table_names():
         raise SystemExit("public_opportunities already exists; inspect it instead of rerunning migration")
     if engine.dialect.name == "postgresql":

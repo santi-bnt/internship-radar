@@ -18,7 +18,7 @@ The existing refresh pipeline now handles official ATS APIs, optional discovery 
 
 The public demo stays read-only: the BFF rejects writes and the backend independently rejects mutations when `PUBLIC_DEMO_MODE=true`. Public UI does not bootstrap an operator's opportunity collection. Scheduled automation remains opt-in and uses only a separate demo database.
 
-New additive schema revisions are `20261101_32` (candidate-owned opportunity metadata) and `20261104_33` (observations, state, description history). Apply with `python -m alembic upgrade head` only against the database for this installation. No private candidate data migration is included.
+The official schema includes `20261101_32` (candidate-owned opportunity metadata) and `20261104_33` (observations, state, description history). Revision 33 creates three owner-scoped history tables and backfills each existing job's source and non-empty description into them; it does not rewrite the original job, profile, CV, application, or favorite rows. The public catalog revision depends on 33 to keep one Alembic head, but its production preflight accepts only an already-applied 33. A database at 32 is rejected so the catalog workflow cannot unexpectedly run the historical evidence backfill. Reconcile that database separately before applying the catalog revision.
 
 ## Resumes
 
