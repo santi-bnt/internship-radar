@@ -1,36 +1,76 @@
-﻿from sqlalchemy import inspect, text
+"""Read-only, exact-state preflight for the reviewed public-catalog revisions."""
+import argparse
+
+from sqlalchemy import inspect, text
 
 from app.db.session import engine
 
-EXPECTED = "20261104_33"
+TARGET_PREDECESSORS = {
+    "20261104_33": "20261101_32",
+    "20261222_41": "20261104_33",
+    "20261223_42": "20261222_41",
+}
 
 
-def require_expected_revision(revisions: list[str]) -> None:
-    if revisions != [EXPECTED]:
-        raise SystemExit(f"Expected exactly revision {EXPECTED}; refusing migration")
+def require_expected_revision(revisions: list[str], target: str) -> None:
+    expected = TARGET_PREDECESSORS[target]
+    if revisions != [expected]:
+        if revisions == ["20261101_32"] and target != "20261104_33":
+            raise SystemExit(
+                "Detected Neon revision 20261101_32. Revision 20261104_33 must run first; "
+                "it creates and backfills discovery evidence from existing jobs."
+            )
+        detected = ", ".join(revisions) if revisions else "no Alembic revision"
+        raise SystemExit(f"Detected Neon revision {detected}; expected exactly {expected} for target {target}. Refusing migration")
 
 
-def main() -> int:
-    # app.db.session has a local SQLite fallback for development. A missing or
-    # misconfigured GitHub secret must never make this command appear to have
-    # preflighted Neon, so require PostgreSQL before inspecting anything.
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--target", choices=sorted(TARGET_PREDECESSORS), default="20261222_41")
+    args = parser.parse_args(argv)
     if engine.dialect.name != "postgresql":
         raise SystemExit("DATABASE_URL must target PostgreSQL/Neon; refusing a local SQLite preflight")
 
     inspector = inspect(engine)
-    if "alembic_version" not in inspector.get_table_names():
+    tables = set(inspector.get_table_names())
+    if "alembic_version" not in tables:
         raise SystemExit("No Alembic revision exists; refusing historical initialization")
     with engine.connect() as connection:
         revisions = connection.execute(text("SELECT version_num FROM alembic_version")).scalars().all()
-    require_expected_revision(revisions)
-    if "public_opportunities" in inspector.get_table_names():
-        raise SystemExit("public_opportunities already exists; inspect it instead of rerunning migration")
-    if engine.dialect.name == "postgresql":
-        with engine.connect() as connection:
-            can_create = connection.execute(text("SELECT has_schema_privilege(current_user, 'public', 'CREATE')")).scalar_one()
-        if not can_create:
-            raise SystemExit("Neon role lacks CREATE on public schema")
-    print("Preconditions pass: exact predecessor revision, target table absent, required DDL permission present.")
+    require_expected_revision(revisions, args.target)
+    print(f"Detected Neon revision {revisions[0]}.")
+    if args.target == "20261104_33":
+        print("Detected Neon revision 20261101_32. Revision 20261104_33 will backfill discovery evidence from existing jobs.")
+    if args.target == "20261222_41":
+        evidence_columns = {
+            "opportunity_source_observations": {"id", "job_id", "owner_user_id", "observation_key", "source", "source_url", "external_id", "first_seen_at", "last_seen_at"},
+            "opportunity_discovery_state": {"job_id", "owner_user_id", "availability", "closed_at", "facts", "duplicate_confidence", "duplicate_candidate_id"},
+            "job_description_snapshots": {"id", "job_id", "owner_user_id", "content_hash", "description", "source_url", "recorded_at"},
+        }
+        for table, expected_columns in evidence_columns.items():
+            if table not in tables or not expected_columns.issubset({column["name"] for column in inspector.get_columns(table)}):
+                raise SystemExit(f"Revision 33 structural prerequisite is missing or incomplete: {table}")
+        if "public_opportunities" in tables:
+            raise SystemExit("public_opportunities already exists; inspect it instead of rerunning migration")
+    elif args.target == "20261223_42" and ("public_opportunities" not in tables or "public_opportunity_tracking" in tables):
+        raise SystemExit("Revision 41 catalog must exist and per-user tracking must be absent before revision 42")
+    elif args.target == "20261104_33":
+        required_job_columns = {"owner_user_id", "source_name", "source_url", "external_id", "description", "first_seen_at", "last_seen_at", "last_checked_at"}
+        if "jobs" not in tables or not required_job_columns.issubset({column["name"] for column in inspector.get_columns("jobs")}):
+            raise SystemExit("Revision 32 jobs schema is incomplete for the reviewed discovery migration")
+        if {"opportunity_source_observations", "opportunity_discovery_state", "job_description_snapshots"} & tables:
+            raise SystemExit("Discovery evidence tables already exist; inspect partial state instead of applying revision 33")
+        if {"public_opportunities", "public_opportunity_tracking"} & tables:
+            raise SystemExit("A later public catalog table already exists; inspect partial state instead of applying revision 33")
+    if args.target == "20261223_42":
+        from app.services.public_opportunity_catalog import validate_public_catalog_schema
+
+        validate_public_catalog_schema(engine)
+    with engine.connect() as connection:
+        can_create = connection.execute(text("SELECT has_schema_privilege(current_user, 'public', 'CREATE')")).scalar_one()
+    if not can_create:
+        raise SystemExit("Neon role lacks CREATE on public schema")
+    print(f"Preconditions pass: exact predecessor for {args.target}, target-specific schema state, required DDL permission present.")
     return 0
 
 

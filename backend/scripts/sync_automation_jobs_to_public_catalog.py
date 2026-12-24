@@ -3,10 +3,13 @@ import json
 
 from app.core.config import settings
 from app.db.session import SessionLocal
+from app.db.production_guard import require_production_catalog_database
 from app.services.public_opportunity_catalog import export_public_opportunities, import_public_opportunities
 
 
 def main() -> int:
+    from app.db.session import engine
+    require_production_catalog_database(engine)
     owner_id = settings.effective_automation_user_id
     if not owner_id or not settings.primary_user_id.strip() or owner_id == settings.primary_user_id.strip():
         raise SystemExit("A distinct AUTOMATION_USER_ID and PRIMARY_USER_ID deny-list are required")

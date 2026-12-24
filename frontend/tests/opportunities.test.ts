@@ -33,8 +33,16 @@ describe("saved opportunity search", () => {
   it("classifies geography and rejects unsafe website links", () => {
     expect(countryGroup("USA")).toBe("United States");
     expect(countryGroup("Switzerland")).toBe("Europe");
-    expect(countryGroup("Mexico")).toBe("Other");
+    expect(countryGroup("Mexico")).toBe("Mexico");
+    expect(countryGroup("México")).toBe("Mexico");
     expect(safeWebsite("javascript:alert(1)")).toBeUndefined();
     expect(safeWebsite("https://eee.epfl.ch/")).toBe("https://eee.epfl.ch/");
+  });
+  it("filters Mexico and distinguishes Guadalajara from other Jalisco locations", () => {
+    const guadalajara = make({id: 20, country: "Mexico", city: "Guadalajara", location: "Guadalajara, Jalisco, Mexico", profile_evaluation: {score: 83, eligibility_status: "ELIGIBLE", recommendation: "Apply Now", reasons: [], matched_skills: [], missing_required_skills: []}});
+    const tlaquepaque = make({id: 21, country: "Mexico", city: "Tlaquepaque", location: "Tlaquepaque, Jalisco, Mexico", profile_evaluation: {score: 44, eligibility_status: "UNKNOWN", recommendation: "Review", reasons: [], matched_skills: [], missing_required_skills: []}});
+    expect(filterOpportunities([guadalajara, tlaquepaque], "", {country: "Mexico"}, "Best Match").map(o => o.id)).toEqual([20, 21]);
+    expect(filterOpportunities([guadalajara, tlaquepaque], "Guadalajara", {}, "Best Match").map(o => o.id)).toEqual([20]);
+    expect(filterOpportunities([guadalajara, tlaquepaque], "", {profile_eligibility: "ELIGIBLE"}, "Best Match").map(o => o.id)).toEqual([20]);
   });
 });

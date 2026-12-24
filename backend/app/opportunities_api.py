@@ -8,11 +8,12 @@ from sqlalchemy.orm import Session
 
 from app.db.session import get_db
 from app.security.private_api import require_private_api
-from app.models import Job, OpportunityTracking
+from app.models import Job, OpportunityTracking, PublicOpportunity
 from app.schemas.opportunities import OpportunityInput
 from app.services import opportunity_dashboard as dashboard
 from app.services.opportunity_seeds import bootstrap
 from app.services.opportunity_discovery import DiscoveryQuery, provider
+from app.services import shared_opportunities
 
 router = APIRouter(prefix="/api/opportunities", tags=["Opportunities"])
 Owner = Annotated[str, Depends(require_private_api)]
@@ -33,7 +34,8 @@ def initial_collection(owner: Owner, db: Database):
 
 @router.get("")
 def opportunities(owner: Owner, db: Database):
-    return dashboard.list_opportunities(db, owner)
+    personal = dashboard.list_opportunities(db, owner)
+    return shared_opportunities.list_for_owner(db, owner, personal)
 
 
 @router.post("")
@@ -66,11 +68,19 @@ async def discover(value: DiscoveryQuery, owner: Owner, db: Database):
 
 @router.get("/{job_id}")
 def opportunity(job_id: int, owner: Owner, db: Database):
+    shared = shared_opportunities.get_for_owner(db, owner, job_id)
+    if shared:
+        return shared_opportunities.project_for_owner(db, owner, *shared)
     return dashboard.snapshot(db, owned(db, owner, job_id))
 
 
 @router.put("/{job_id}")
 def edit_opportunity(job_id: int, value: OpportunityInput, owner: Owner, db: Database):
+    shared = shared_opportunities.get_for_owner(db, owner, job_id)
+    if shared:
+        result = shared_opportunities.update_assessment(db, owner, shared[0], value)
+        db.commit()
+        return result
     original = owned(db, owner, job_id)
     job, _ = dashboard.save(db, owner, value, original)
     if job.id != job_id:
@@ -96,6 +106,11 @@ def update_metadata(db, job, changes):
 
 @router.post("/{job_id}/favorite")
 def favorite(job_id: int, value: Favorite, owner: Owner, db: Database):
+    shared = shared_opportunities.get_for_owner(db, owner, job_id)
+    if shared:
+        result = shared_opportunities.set_favorite(db, owner, shared[0], value.favorite)
+        db.commit()
+        return result
     job = owned(db, owner, job_id)
     update_metadata(db, job, {"favorite": value.favorite})
     db.commit()
@@ -104,6 +119,11 @@ def favorite(job_id: int, value: Favorite, owner: Owner, db: Database):
 
 @router.post("/{job_id}/applied")
 def applied(job_id: int, owner: Owner, db: Database):
+    shared = shared_opportunities.get_for_owner(db, owner, job_id)
+    if shared:
+        result = shared_opportunities.apply(db, owner, shared[0])
+        db.commit()
+        return result
     job = owned(db, owner, job_id)
     update_metadata(db, job, {"status": "Applied"})
     dashboard.sync_application(db, job, owner, "Applied")

@@ -7,9 +7,11 @@ from app.services.automation_identity import ensure_automation_identity
 from app.services.public_opportunity_catalog import validate_public_catalog_schema
 from app.db.startup import verify_migrated_database_for_automation
 from app.core.config import settings
+from app.db.production_guard import require_production_catalog_database
 
 
 def main() -> int:
+    require_production_catalog_database(engine)
     verify_migrated_database_for_automation()
     validate_public_catalog_schema(engine)
     with SessionLocal() as db:

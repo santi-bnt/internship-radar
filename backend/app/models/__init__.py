@@ -1,5 +1,5 @@
 from app.models.opportunities import OpportunityTracking
-from app.models.public_catalog import PublicOpportunity
+from app.models.public_catalog import PublicOpportunity, PublicOpportunityTracking
 from app.models.entities import (
     AIDecisionLog,
     AIUserSettings,
@@ -32,6 +32,7 @@ from app.models.entities import (
 __all__ = [
     "OpportunityTracking",
     "PublicOpportunity",
+    "PublicOpportunityTracking",
     "AIDecisionLog",
     "AIUserSettings",
     "CompanyTalentProfile",

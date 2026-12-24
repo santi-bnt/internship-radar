@@ -6,6 +6,7 @@ from pathlib import Path
 from sqlalchemy.orm import Session
 
 from app.db.session import engine
+from app.db.production_guard import require_production_catalog_database
 from app.services.public_opportunity_catalog import import_public_opportunities, validate_public_catalog_schema
 
 
@@ -13,6 +14,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("catalog", type=Path)
     args = parser.parse_args()
+    require_production_catalog_database(engine)
     payload = json.loads(args.catalog.read_text(encoding="utf-8"))
     schema = validate_public_catalog_schema(engine)
     with Session(engine) as db:

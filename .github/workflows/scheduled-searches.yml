@@ -1,6 +1,10 @@
 ﻿name: Public opportunity automation
 
 on:
+  schedule:
+    - cron: "17 */6 * * *"
+    - cron: "31 3 * * *"
+    - cron: "47 9 * * *"
   workflow_dispatch:
     inputs:
       task:
@@ -37,7 +41,7 @@ concurrency:
 
 jobs:
   automate:
-    if: inputs.confirm_write == 'yes' && contains(fromJSON('["high_priority","general","verification","catalog_sync"]'), inputs.task)
+    if: (github.event_name == 'schedule' && vars.PUBLIC_AUTOMATION_VALIDATED == 'catalog-42-live-verified' && vars.ENABLE_PUBLIC_AUTOMATION == 'true') || (github.event_name == 'workflow_dispatch' && inputs.confirm_write == 'yes' && contains(fromJSON('["high_priority","general","verification","catalog_sync"]'), inputs.task))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
