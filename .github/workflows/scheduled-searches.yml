@@ -26,11 +26,11 @@ on:
       confirm_write:
         description: Required confirmation before any database-writing task
         required: true
-        default: no
+        default: "no"
         type: choice
         options:
-          - no
-          - yes
+          - "no"
+          - "yes"
 
 permissions:
   contents: read
