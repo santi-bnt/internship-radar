@@ -152,6 +152,9 @@ def audit_revision_40_schema(
         connection.exec_driver_sql("SET TRANSACTION READ ONLY")
         inspector = inspect(connection)
         schema_name = connection.execute(text("SELECT current_schema()")).scalar_one()
+        server_version = connection.execute(
+            text("SELECT current_setting('server_version')")
+        ).scalar_one()
         if expected_schema is not None and schema_name != expected_schema:
             raise SystemExit(
                 f"Expected PostgreSQL schema {expected_schema}; current schema is {schema_name}."
