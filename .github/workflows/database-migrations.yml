@@ -69,6 +69,7 @@ jobs:
         working-directory: backend
     env:
       TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/neon_schema_clone
+      TEST_PSQL_URL: postgresql://postgres:postgres@localhost:5432/neon_schema_clone
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -93,12 +94,12 @@ jobs:
           then exit 1; else echo 'Schema dump contains no table rows.'; fi
       - name: Prepare the empty local clone schema
         run: >-
-          psql "$TEST_DATABASE_URL" --set ON_ERROR_STOP=1
+          psql "$TEST_PSQL_URL" --set ON_ERROR_STOP=1
           --command "DROP SCHEMA public CASCADE; CREATE SCHEMA public"
       - name: Load schema-only copy into isolated PostgreSQL
-        run: psql "$TEST_DATABASE_URL" --set ON_ERROR_STOP=1 --file "$RUNNER_TEMP/neon-public-schema.sql"
+        run: psql "$TEST_PSQL_URL" --set ON_ERROR_STOP=1 --file "$RUNNER_TEMP/neon-public-schema.sql"
       - name: Set the observed revision on the schema-only test copy
-        run: psql "$TEST_DATABASE_URL" --set ON_ERROR_STOP=1 --command "INSERT INTO public.alembic_version (version_num) VALUES ('20261112_40')"
+        run: psql "$TEST_PSQL_URL" --set ON_ERROR_STOP=1 --command "INSERT INTO public.alembic_version (version_num) VALUES ('20261112_40')"
       - name: Verify 40 to 42 migration against the isolated Neon schema copy
         env:
           DATABASE_URL: ${{ env.TEST_DATABASE_URL }}
