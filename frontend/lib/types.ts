@@ -181,6 +181,34 @@ export interface Stats {
   latest_search_status: string | null;
   latest_search_progress: string | null;
   latest_search_errors: string;
+  opportunity_catalog: OpportunityCatalogSummary;
+}
+
+export interface OpportunitySummaryItem {
+  id: number;
+  program: string;
+  organization: string;
+  country: string;
+  city: string;
+  program_type: string;
+  status: string;
+  fit_score: number | null;
+  eligibility_status: string;
+  official_url: string;
+}
+
+export interface OpportunityCatalogSummary {
+  total_unique: number;
+  private_unique: number;
+  shared_unique: number;
+  by_country: Record<string, number>;
+  by_category: Record<string, number>;
+  guadalajara_zmg: number;
+  public_verified_open: number;
+  public_unknown_status_or_evidence: number;
+  favorites: number;
+  best_matches: OpportunitySummaryItem[];
+  recent: OpportunitySummaryItem[];
 }
 
 export interface Profile {

@@ -5,9 +5,9 @@ from sqlalchemy import delete, func, select
 
 from app.core.config import settings
 from app.db.session import SessionLocal
-from app.db.init_db import _consolidate_primary_identity
+from app.db.init_db import _consolidate_primary_identity, init_db
 from app.main import app
-from app.models import Job, JobAnalysis, ResumeProfile, UserProfile
+from app.models import Application, Job, JobAnalysis, Notification, ResumeProfile, UserProfile
 from app.services.resume_generation import generate_local_content
 from app.security.identity import (
     IdentityValidationError,
@@ -45,6 +45,77 @@ def test_health_is_public_and_contains_only_safe_status_fields():
     assert "database_url" not in serialized
 
 
+def test_legacy_jobs_and_dashboard_application_counts_are_owner_scoped():
+    init_db()
+    owner_a = "internship-radar-primary"
+    owner_b = JOSHUA_USER_ID
+    marker = "cross-owner-catalog-audit"
+    with TestClient(app, headers=security_headers()) as first:
+        baseline_a = first.get("/api/stats").json()["applications"]
+    with TestClient(app, headers=security_headers(JOSHUA_EMAIL, subject=JOSHUA_USER_ID)) as second:
+        baseline_b = second.get("/api/stats").json()["applications"]
+    with SessionLocal() as db:
+        jobs = [
+            Job(owner_user_id=owner_a, title=f"{marker} A", company="Scope A", source_name="test", source_url="https://example.org/scope-a", apply_url="https://example.org/scope-a", status="active", raw_data_hash=f"{marker}-a"),
+            Job(owner_user_id=owner_b, title=f"{marker} B", company="Scope B", source_name="test", source_url="https://example.org/scope-b", apply_url="https://example.org/scope-b", status="active", raw_data_hash=f"{marker}-b"),
+        ]
+        db.add_all(jobs)
+        db.flush()
+        job_ids = [job.id for job in jobs]
+        apps = [
+            Application(owner_user_id=owner_a, job_id=job_ids[0], company="Scope A", status="Saved"),
+            Application(owner_user_id=owner_b, job_id=job_ids[1], company="Scope B", status="Saved"),
+        ]
+        db.add_all(apps)
+        db.commit()
+        app_ids = [application.id for application in apps]
+        notifications = [
+            Notification(owner_user_id=owner_a, job_id=job_ids[0], notification_type="audit", recipient="a@example.test", subject=f"{marker} A", provider="test", status="sent", content_hash=f"{marker}-notification-a"),
+            Notification(owner_user_id=owner_b, job_id=job_ids[1], notification_type="audit", recipient="b@example.test", subject=f"{marker} B", provider="test", status="sent", content_hash=f"{marker}-notification-b"),
+        ]
+        db.add_all(notifications)
+        db.commit()
+        notification_ids = [notification.id for notification in notifications]
+
+    try:
+        with TestClient(app, headers=security_headers()) as first:
+            jobs_a = first.get(f"/api/jobs?q={marker}").json()
+            applications_a = first.get("/api/applications").json()
+            notifications_a = first.get("/api/notifications").json()
+            foreign_job = first.get(f"/api/jobs/{job_ids[1]}")
+            foreign_archive = first.post(f"/api/jobs/{job_ids[1]}/archive")
+            foreign_update = first.put(f"/api/applications/{app_ids[1]}", json={"notes": "should not cross owners"})
+            foreign_delete = first.delete(f"/api/applications/{app_ids[1]}?confirm=true")
+        with TestClient(app, headers=security_headers(JOSHUA_EMAIL, subject=JOSHUA_USER_ID)) as second:
+            jobs_b = second.get(f"/api/jobs?q={marker}").json()
+            applications_b = second.get("/api/applications").json()
+            notifications_b = second.get("/api/notifications").json()
+        with TestClient(app, headers=security_headers()) as first:
+            stats_a = first.get("/api/stats").json()
+        with TestClient(app, headers=security_headers(JOSHUA_EMAIL, subject=JOSHUA_USER_ID)) as second:
+            stats_b = second.get("/api/stats").json()
+
+        assert {item["id"] for item in jobs_a["items"]} == {job_ids[0]}
+        assert {item["id"] for item in jobs_b["items"]} == {job_ids[1]}
+        application_ids_a = {item["id"] for item in applications_a}
+        application_ids_b = {item["id"] for item in applications_b}
+        assert app_ids[0] in application_ids_a and app_ids[1] not in application_ids_a
+        assert app_ids[1] in application_ids_b and app_ids[0] not in application_ids_b
+        notification_ids_a = {item["id"] for item in notifications_a}
+        notification_ids_b = {item["id"] for item in notifications_b}
+        assert notification_ids[0] in notification_ids_a and notification_ids[1] not in notification_ids_a
+        assert notification_ids[1] in notification_ids_b and notification_ids[0] not in notification_ids_b
+        assert foreign_update.status_code == 404
+        assert foreign_delete.status_code == 404
+        assert foreign_job.status_code == 404 and foreign_archive.status_code == 404
+        assert stats_a["applications"] == baseline_a + 1
+        assert stats_b["applications"] == baseline_b + 1
+    finally:
+        with SessionLocal() as db:
+            db.query(Application).filter(Application.id.in_(app_ids)).delete(synchronize_session=False)
+            db.query(Notification).filter(Notification.id.in_(notification_ids)).delete(synchronize_session=False)
+            db.query(Job).filter(Job.id.in_(job_ids)).delete(synchronize_session=False)
+            db.commit()
 def test_private_api_requires_both_service_and_signed_user_identity():
     with TestClient(app) as client:
         assert client.get("/api/jobs").status_code == 401

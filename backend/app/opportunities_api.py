@@ -1,7 +1,7 @@
 from typing import Annotated
 from datetime import datetime, timezone
 import httpx
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -40,9 +40,53 @@ def opportunities(owner: Owner, db: Database):
 
 @router.post("")
 def create_opportunity(value: OpportunityInput, owner: Owner, db: Database):
+    shared = shared_opportunities.find_public_duplicate(db, value)
+    if shared is not None:
+        existing = shared_opportunities.get_for_owner(db, owner, -shared.id)
+        if existing is None:
+            raise HTTPException(404, "Shared opportunity not found")
+        saved = shared_opportunities.update_assessment(db, owner, existing[0], value)
+        db.commit()
+        return {"created": False, "opportunity": saved}
     job, created = dashboard.save(db, owner, value)
     db.commit()
     return {"created": created, "opportunity": dashboard.snapshot(db, job)}
+
+
+@router.get("/page")
+def opportunity_page(
+    owner: Owner,
+    db: Database,
+    q: str = Query(default="", max_length=300),
+    country: str = "",
+    research_areas: str = "",
+    program_type: str = "",
+    profile_eligibility: str = "",
+    funding: str = "",
+    recommendation_letters: str = "",
+    status: str = "",
+    priority: str = "",
+    favorite: bool = False,
+    sort: str = "Best Match",
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=24, ge=1, le=100),
+):
+    personal = dashboard.list_opportunities(db, owner)
+    filters = {
+        "country": country,
+        "research_areas": research_areas,
+        "program_type": program_type,
+        "profile_eligibility": profile_eligibility,
+        "funding": funding,
+        "recommendation_letters": recommendation_letters,
+        "status": status,
+        "priority": priority,
+        "favorite": "yes" if favorite else "",
+    }
+    return shared_opportunities.page_for_owner(
+        db, owner, existing_jobs=personal, query=q, filters=filters,
+        sort=sort, page=page, page_size=page_size,
+    )
 
 
 @router.post("/discover")
@@ -55,11 +99,15 @@ async def discover(value: DiscoveryQuery, owner: Owner, db: Database):
     except (httpx.HTTPError, ValueError, TypeError, KeyError):
         raise HTTPException(502, "Search provider unavailable. Check backend configuration or retry later.")
     jobs = db.scalars(select(Job).where(Job.owner_user_id == owner)).all()
+    public_urls = {
+        dashboard.canonical_url(url)
+        for url in db.scalars(select(PublicOpportunity.official_url)).all()
+    }
     unique = []
     seen = set()
     for result in results:
         key = dashboard.canonical_url(result.official_url)
-        if key in seen or dashboard.duplicate(jobs, result):
+        if key in seen or key in public_urls or dashboard.duplicate(jobs, result):
             continue
         seen.add(key)
         unique.append(result.model_dump(mode="json") | {"why_match": "Returned by your research query from an official-domain page. Eligibility, funding and dates require source review."})
@@ -72,6 +120,18 @@ def opportunity(job_id: int, owner: Owner, db: Database):
     if shared:
         return shared_opportunities.project_for_owner(db, owner, *shared)
     return dashboard.snapshot(db, owned(db, owner, job_id))
+
+
+@router.post("/{job_id}/materialize")
+def materialize_shared_opportunity(job_id: int, owner: Owner, db: Database):
+    shared = shared_opportunities.get_for_owner(db, owner, job_id)
+    if shared is None:
+        raise HTTPException(404, "Shared opportunity not found")
+    job = shared_opportunities.materialize_for_owner(db, owner, shared[0])
+    db.commit()
+    return {"job_id": job.id, "url": f"/jobs/{job.id}"}
+
+
 
 
 @router.put("/{job_id}")

@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine, func, select
+from sqlalchemy import create_engine, event, func, select
 from sqlalchemy.orm import Session
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
@@ -353,6 +353,77 @@ def test_existing_opportunities_projection_filters_all_44_mexico_catalog_rows(en
         assert len(mexican) == 44
         assert len(guadalajara_search) == 22
         assert any(row["city"] == "Tlaquepaque" and "guadalajara" not in row["location"].casefold() for row in mexican)
+        mexico_page = shared_opportunities.page_for_owner(db, "catalog-test-user", query="", filters={"country": "Mexico"}, page=1, page_size=10)
+        guadalajara_page = shared_opportunities.page_for_owner(db, "catalog-test-user", query="Guadalajara", filters={"country": "Mexico"}, page=1, page_size=24)
+        us_page = shared_opportunities.page_for_owner(db, "catalog-test-user", query="", filters={"country": "United States"}, page=1, page_size=10)
+        canada_page = shared_opportunities.page_for_owner(db, "catalog-test-user", query="", filters={"country": "Canada"}, page=1, page_size=10)
+        assert mexico_page["total"] == 44 and len(mexico_page["items"]) == 10
+        assert guadalajara_page["total"] == 22
+        assert us_page["total"] == 356 and len(us_page["items"]) == 10
+        assert canada_page["total"] == 291 and len(canada_page["items"]) == 10
+
+
+def test_unified_dashboard_summary_handles_full_catalog_without_n_plus_one(monkeypatch):
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    now = datetime.now(timezone.utc)
+    rows = []
+    countries = ["Mexico"] * 44 + ["United States"] * 356 + ["Canada"] * 291 + ["Remote"] * 83 + ["Unknown"] * 637 + ["Switzerland"]
+    for index, country in enumerate(countries):
+        location = "Guadalajara, Jalisco, Mexico" if index < 22 else "Monterrey, Mexico" if index < 44 else country
+        is_verified_open = index < 200
+        rows.append(PublicOpportunity(
+            source_key="Performance fixture", external_key=f"catalog-{index}",
+            company=f"Company {index % 40}", title=f"Opportunity {index}",
+            description="Public description", location=location, country=country,
+            category="research" if index % 4 == 0 else "job",
+            official_url=f"https://example.org/opportunities/{index}", status="open" if is_verified_open else "unknown",
+            evidence_source="Official careers page" if is_verified_open else "",
+            evidence_url=f"https://example.org/opportunities/{index}",
+            evidence_checked_at=now if is_verified_open else None, payload_hash=f"{index:064x}",
+        ))
+    with Session(engine) as db:
+        db.add_all(rows)
+        db.commit()
+
+    calls = 0
+    original = shared_opportunities._profile_evaluation
+
+    def counted(row, profile, resume):
+        nonlocal calls
+        calls += 1
+        return original(row, profile, resume)
+
+    monkeypatch.setattr(shared_opportunities, "_profile_evaluation", counted)
+    selects = 0
+
+    def count_selects(_connection, _cursor, statement, _parameters, _context, _executemany):
+        nonlocal selects
+        if statement.lstrip().upper().startswith("SELECT"):
+            selects += 1
+
+    event.listen(engine, "before_cursor_execute", count_selects)
+    try:
+        with Session(engine) as db:
+            first = shared_opportunities.summary_for_owner(db, "performance-user")
+            first_selects = selects
+            second = shared_opportunities.summary_for_owner(db, "performance-user")
+    finally:
+        event.remove(engine, "before_cursor_execute", count_selects)
+        engine.dispose()
+
+    assert first["total_unique"] == 1412
+    assert first["by_country"]["Mexico"] == 44
+    assert first["by_country"]["United States"] == 356
+    assert first["by_country"]["Canada"] == 291
+    assert first["guadalajara_zmg"] == 22
+    assert first["public_verified_open"] == 200
+    assert first["public_unknown_status_or_evidence"] == 1212
+    assert first["by_category"]["Research"] + first["by_category"]["Industry"] == 1412
+    assert second["total_unique"] == first["total_unique"]
+    assert calls == 1412
+    assert first_selects <= 8
+    assert selects - first_selects <= 8
 
 
 def test_automation_identity_bootstrap_is_neutral_scoped_and_idempotent(engine, monkeypatch):
