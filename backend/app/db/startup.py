@@ -25,6 +25,9 @@ def prepare_database_for_runtime() -> bool:
     """
     from app.jobs.prepare_database import _verify_model_schema
 
+    if settings.environment.strip().lower() in {"prod", "production"} and engine.dialect.name != "postgresql":
+        raise RuntimeError("Production runtime requires Neon/PostgreSQL; local SQLite is development/test only")
+
     tables = set(inspect(engine).get_table_names())
     if not tables:
         init_db()

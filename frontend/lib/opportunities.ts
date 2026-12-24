@@ -5,9 +5,11 @@ export const funding = ["Fully funded", "Paid", "Stipend", "Housing support", "T
 export const letters = ["Required", "Optional", "Not required", "Unknown"];
 export const statuses = ["Unknown", "Not Open Yet", "Open", "Recruiter Contacted", "Applying", "Applied", "Interview", "Accepted", "Rejected", "Closed"];
 export const priorities = ["Very High", "High", "Medium", "Low"];
+export const profileEligibility = ["ELIGIBLE", "LIKELY_ELIGIBLE", "UNKNOWN", "LIKELY_INELIGIBLE", "NOT_ELIGIBLE"];
 export const sorts = ["Best Match", "Deadline", "Priority", "Recently Added", "Recently Updated", "Country", "University"];
 export type Opportunity = {
   id: number; program: string; organization: string; country: string; city: string;
+  location?: string;
   official_url: string; application_url: string; description: string; research_areas: string[];
   lab: string; professor: string; notes: string; program_type: string;
   international_eligibility: string; eligibility_notes: string; funding: string[]; funding_notes: string;
@@ -16,12 +18,14 @@ export type Opportunity = {
   required_documents: string[]; deadline: string | null; deadline_at: string | null; deadline_notes: string;
   supporting_urls: string[]; fit_score: number | null; fit_reasons: string[]; created_at: string; updated_at: string;
   employment_type: string; compatibility_level: string; compatibility_notes: string;
+  profile_evaluation?: {score: number | null; eligibility_status: string; recommendation: string; reasons: string[]; matched_skills: string[]; missing_required_skills: string[]};
+  materialized_job_id?: number | null;
   provenance?: {kind: string; verified_on?: string; urls?: string[]; note?: string};
 };
-export type OpportunityInput = Omit<Opportunity, "id" | "fit_score" | "fit_reasons" | "created_at" | "updated_at" | "provenance">;
+export type OpportunityInput = Omit<Opportunity, "id" | "fit_score" | "fit_reasons" | "created_at" | "updated_at" | "provenance" | "location" | "materialized_job_id" | "profile_evaluation">;
 export function inputOf(value: Opportunity): OpportunityInput {
-  const { id, fit_score, fit_reasons, created_at, updated_at, provenance, ...input } = value;
-  void id; void fit_score; void fit_reasons; void created_at; void updated_at; void provenance;
+  const { id, fit_score, fit_reasons, created_at, updated_at, provenance, location, materialized_job_id, profile_evaluation, ...input } = value;
+  void id; void fit_score; void fit_reasons; void created_at; void updated_at; void provenance; void location; void materialized_job_id; void profile_evaluation;
   return input;
 }
 export const emptyOpportunity: OpportunityInput = {
@@ -39,16 +43,18 @@ export function countryGroup(country: string): string {
   const key = normalize(country);
   if (["united states", "united states of america", "usa", "us"].includes(key)) return "United States";
   if (key === "canada") return "Canada";
+  if (key === "mexico") return "Mexico";
   return europe.has(key) ? "Europe" : "Other";
 }
 export function filterOpportunities(values: Opportunity[], query: string, filters: Filters, sort: string): Opportunity[] {
   const terms = normalize(query).trim().split(/\s+/).filter(Boolean);
   const filtered = values.filter(o => {
-    const haystack = normalize([o.program, o.organization, o.country, o.city, ...o.research_areas, o.lab, o.professor, o.description, o.international_eligibility, o.eligibility_notes, o.notes].join(" "));
+    const haystack = normalize([o.program, o.organization, o.country, o.city, o.location, ...o.research_areas, o.lab, o.professor, o.description, o.international_eligibility, o.eligibility_notes, o.notes].join(" "));
     return terms.every(t => haystack.includes(t)) && Object.entries(filters).every(([key, value]) => {
       if (!value) return true;
       if (key === "country") return countryGroup(o.country) === value;
       if (key === "favorite") return o.favorite;
+      if (key === "profile_eligibility") return o.profile_evaluation?.eligibility_status === value;
       const actual = o[key as keyof Opportunity];
       return Array.isArray(actual) ? actual.includes(value as never) : actual === value;
     });

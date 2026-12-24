@@ -11,6 +11,15 @@ on:
         options:
           - preflight
           - migrate
+      target_revision:
+        description: Select only the reviewed additive revision
+        required: true
+        default: 20261222_41
+        type: choice
+        options:
+          - 20261104_33
+          - 20261222_41
+          - 20261223_42
       confirm_apply:
         description: Required confirmation for migration mode
         required: true
@@ -44,6 +53,7 @@ jobs:
         working-directory: backend
     env:
       DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      TARGET_REVISION: ${{ inputs.target_revision }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -53,7 +63,7 @@ jobs:
           cache-dependency-path: backend/requirements.txt
       - run: python -m pip install -r requirements.txt
       - name: Read-only Neon preflight
-        run: python -m scripts.check_public_catalog_migration
+        run: python -m scripts.check_public_catalog_migration --target "$TARGET_REVISION"
 
   migrate:
     if: inputs.mode == 'migrate' && inputs.confirm_apply == 'yes' && inputs.backup_confirmed == 'yes'
@@ -65,6 +75,7 @@ jobs:
         working-directory: backend
     env:
       DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      TARGET_REVISION: ${{ inputs.target_revision }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -74,8 +85,12 @@ jobs:
           cache-dependency-path: backend/requirements.txt
       - run: python -m pip install -r requirements.txt
       - name: Recheck exact preconditions immediately before DDL
-        run: python -m scripts.check_public_catalog_migration
+        run: python -m scripts.check_public_catalog_migration --target "$TARGET_REVISION"
       - name: Apply only the additive public catalog revision
-        run: python -m alembic upgrade 20261222_41
+        run: python -m alembic upgrade "$TARGET_REVISION"
       - name: Verify catalog schema and write permissions
+        if: inputs.target_revision != '20261104_33'
         run: python -c "from app.db.session import engine; from app.services.public_opportunity_catalog import validate_public_catalog_schema; print(validate_public_catalog_schema(engine))"
+      - name: Verify per-user tracking schema and isolation
+        if: inputs.target_revision == '20261223_42'
+        run: python -c "from app.db.session import engine; from app.services.shared_opportunities import validate_tracking_schema; print(validate_tracking_schema(engine))"

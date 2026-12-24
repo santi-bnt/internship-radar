@@ -1,5 +1,8 @@
 import asyncio
 from datetime import datetime, timezone
+from types import SimpleNamespace
+
+import pytest
 
 from fastapi.testclient import TestClient
 from sqlalchemy import select
@@ -174,3 +177,11 @@ def test_stats_uses_last_completed_search_run():
     payload = response.json()
     assert payload["last_update"] is not None
     assert payload["latest_search_status"] == "completed"
+
+def test_production_runtime_rejects_local_sqlite(monkeypatch):
+    from app.db import startup
+
+    monkeypatch.setattr(startup.settings, "environment", "production")
+    monkeypatch.setattr(startup, "engine", SimpleNamespace(dialect=SimpleNamespace(name="sqlite")))
+    with pytest.raises(RuntimeError, match="Production runtime requires Neon/PostgreSQL"):
+        startup.prepare_database_for_runtime()

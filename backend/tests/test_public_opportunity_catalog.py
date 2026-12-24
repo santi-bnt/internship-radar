@@ -1,16 +1,18 @@
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 import importlib.util
 import json
 from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 
 from app.db.session import Base
-from app.models import Application, CompanySource, Job, PublicOpportunity, ResumeProfile, UserProfile
+from app.models import Application, CompanySource, Job, PublicOpportunity, PublicOpportunityTracking, ResumeProfile, UserProfile
+from app.schemas.opportunities import OpportunityInput
+from app.services import shared_opportunities
 from app.services.public_opportunity_catalog import (
     PUBLIC_FIELDS,
     export_public_opportunities,
@@ -96,6 +98,39 @@ def test_import_is_idempotent_and_does_not_touch_personal_tables(engine):
         assert db.scalar(select(ResumeProfile)) is None
         assert db.scalar(select(UserProfile)) is None
         assert db.scalar(select(Application)) is None
+
+
+def test_stale_catalog_sync_cannot_replace_newer_public_verification(engine):
+    from app.services.public_opportunity_catalog import public_payload_hash
+
+    stale = {
+        "source_key": "Official Feed", "external_key": "freshness-1", "company": "Example",
+        "title": "Intern", "description": "Old catalog description", "location": "Mexico",
+        "country": "Mexico", "category": "job", "official_url": "https://example.org/freshness-1",
+        "posted_date": None, "deadline": None, "status": "unknown", "evidence_source": "Feed",
+        "evidence_url": "https://example.org/freshness-1", "evidence_checked_at": "2026-12-20T00:00:00+00:00",
+        "payload_hash": "",
+    }
+    stale["payload_hash"] = public_payload_hash(stale)
+    stale_payload = {"schema_version": 1, "count": 1, "opportunities": [stale]}
+    with Session(engine) as db:
+        import_public_opportunities(db, stale_payload)
+        current = db.scalar(select(PublicOpportunity).where(PublicOpportunity.external_key == "freshness-1"))
+        current.title = "Current verified title"
+        current.description = "Current verified description"
+        current.status = "open"
+        current.evidence_source = "Official employer page"
+        current.evidence_url = "https://example.org/current"
+        current.evidence_checked_at = datetime.fromisoformat("2026-12-23T12:00:00+00:00")
+        current.payload_hash = "f" * 64
+        db.commit()
+
+        result = import_public_opportunities(db, stale_payload)
+        db.refresh(current)
+        assert result["unchanged"] == 1
+        assert current.title == "Current verified title"
+        assert current.status == "open"
+        assert current.evidence_checked_at.replace(tzinfo=timezone.utc) == datetime.fromisoformat("2026-12-23T12:00:00+00:00")
 
 
 def test_import_rolls_back_the_entire_batch_when_one_record_is_invalid(engine):
@@ -217,6 +252,107 @@ def test_public_catalog_alembic_revision_creates_expected_isolated_table():
     schema = validate_public_catalog_schema(migration_engine)
     assert schema == {"table": "public_opportunities", "columns": 18, "identity_unique": True, "foreign_keys": 0}
     migration_engine.dispose()
+
+
+def test_shared_catalog_is_projected_into_existing_opportunities_with_owner_isolation(engine):
+    with Session(engine) as db:
+        row = PublicOpportunity(
+            source_key="Official Careers", external_key="guadalajara-1", company="Example",
+            title="Embedded Intern", description="Public C++ firmware and embedded systems internship",
+            location="Guadalajara, Jalisco, Mexico", country="Mexico", category="job",
+            official_url="https://example.org/jobs/guadalajara-1", posted_date=None, deadline=None,
+            status="open", evidence_source="Official board", evidence_url="https://example.org/jobs",
+            evidence_checked_at=None, payload_hash="a" * 64,
+        )
+        db.add(row)
+        db.add(UserProfile(
+            owner_user_id="candidate-a", full_name="Candidate A", degree="Engineering",
+            university="Example", graduation_year=2028, nationality="Mexican", gpa=3.7,
+            skills=["C++", "Embedded Systems"], work_authorized_countries=["Mexico"],
+        ))
+        db.add(UserProfile(
+            owner_user_id="candidate-b", full_name="Candidate B", degree="Engineering",
+            university="Example", graduation_year=2028, nationality="Other", gpa=3.0,
+            skills=[], work_authorized_countries=[],
+        ))
+        db.commit()
+        first = shared_opportunities.set_favorite(db, "candidate-a", row, True)
+        assessment = OpportunityInput.model_construct(
+            program=row.title, organization=row.company, country="Mexico", city="Guadalajara",
+            official_url=row.official_url, application_url=row.official_url, description=row.description,
+            research_areas=[], lab="", professor="", notes="private note A",
+            program_type="Industry Internship", employment_type="Internship", compatibility_level="Strong",
+            compatibility_notes="My assessment", international_eligibility="Unknown",
+            eligibility_notes="", funding=["Unknown"], funding_notes="", recommendation_letters="Unknown",
+            recommendation_notes="", status="Open", priority="High", favorite=True,
+            undergraduate_eligible="Unknown", citizenship_restriction="Unknown", host_required="Unknown",
+            required_documents=[], deadline=None, deadline_at=None, deadline_notes="", supporting_urls=[],
+        )
+        second = shared_opportunities.update_assessment(db, "candidate-a", row, assessment)
+        other_owner = shared_opportunities.list_for_owner(db, "candidate-b", [])[0]
+        first_owner = shared_opportunities.list_for_owner(db, "candidate-a", [])[0]
+        assert first["id"] == -row.id
+        assert second["country"] == "Mexico" and second["city"] == "Guadalajara"
+        assert second["fit_score"] is not None and second["fit_score"] > other_owner["fit_score"]
+        assert second["profile_evaluation"]["eligibility_status"] == "ELIGIBLE"
+        assert other_owner["profile_evaluation"]["eligibility_status"] != "ELIGIBLE"
+        assert first_owner["favorite"] is True and first_owner["notes"] == "private note A"
+        assert other_owner["favorite"] is False and other_owner["notes"] == ""
+        assert other_owner["fit_score"] != second["fit_score"]
+        assert db.scalar(select(func.count()).select_from(PublicOpportunityTracking)) == 1
+        assert row.title == "Embedded Intern" and row.country == "Mexico"
+
+
+def test_shared_application_materializes_only_one_candidate_job(engine):
+    with Session(engine) as db:
+        row = PublicOpportunity(
+            source_key="Official Careers", external_key="application-1", company="Example",
+            title="Research Intern", description="Public description", location="Guadalajara, Jalisco, Mexico",
+            country="Mexico", category="research", official_url="https://example.org/research/application-1",
+            posted_date=None, deadline=None, status="unknown", evidence_source="", evidence_url="https://example.org/research",
+            evidence_checked_at=None, payload_hash="b" * 64,
+        )
+        db.add(row)
+        db.commit()
+        result = shared_opportunities.apply(db, "candidate-a", row)
+        first_job_id = result["materialized_job_id"]
+        again = shared_opportunities.apply(db, "candidate-a", row)
+        applications = list(db.scalars(select(Application).where(Application.owner_user_id == "candidate-a")))
+        jobs = list(db.scalars(select(Job).where(Job.owner_user_id == "candidate-a")))
+        assert first_job_id == again["materialized_job_id"]
+        assert len(jobs) == 1 and jobs[0].id == first_job_id
+        assert len(applications) == 1 and applications[0].status == "Applied"
+        assert db.scalar(select(func.count()).select_from(Job).where(Job.owner_user_id == "candidate-b")) == 0
+        assert db.scalar(select(func.count()).select_from(Application).where(Application.owner_user_id == "candidate-b")) == 0
+        assert db.scalar(select(func.count()).select_from(ResumeProfile)) == 0
+        assert result["status"] == "Applied"
+
+
+def test_reviewed_catalog_has_mexico_and_guadalajara_opportunities():
+    catalog = json.loads((Path(__file__).parents[1] / "public_opportunities.json").read_text(encoding="utf-8"))
+    rows = catalog["opportunities"]
+    mexican = [row for row in rows if row["country"] == "Mexico"]
+    guadalajara = [row for row in rows if "guadalajara" in row["location"].casefold() or "jalisco" in row["location"].casefold()]
+    assert catalog["count"] == 1412
+    assert len(mexican) == 44
+    assert len(guadalajara) == 26
+    assert all(row["country"] == "Mexico" for row in guadalajara)
+    cities = {shared_opportunities._city(row["location"], row["country"]) for row in guadalajara}
+    assert "Guadalajara" in cities and "Tlaquepaque" in cities and "Jalisco" in cities
+    assert shared_opportunities._city("Tlaquepaque, Jalisco, Mexico", "Mexico") != "Guadalajara"
+
+
+def test_existing_opportunities_projection_filters_all_44_mexico_catalog_rows(engine):
+    catalog = json.loads((Path(__file__).parents[1] / "public_opportunities.json").read_text(encoding="utf-8"))
+    with Session(engine) as db:
+        result = import_public_opportunities(db, catalog)
+        projected = shared_opportunities.list_for_owner(db, "catalog-test-user", [])
+        mexican = [row for row in projected if row["country"] == "Mexico"]
+        guadalajara_search = [row for row in projected if "guadalajara" in " ".join([row["city"], row["location"], row["program"], row["organization"]]).casefold()]
+        assert result["total"] == 1412
+        assert len(mexican) == 44
+        assert len(guadalajara_search) == 22
+        assert any(row["city"] == "Tlaquepaque" and "guadalajara" not in row["location"].casefold() for row in mexican)
 
 
 def test_automation_identity_bootstrap_is_neutral_scoped_and_idempotent(engine, monkeypatch):

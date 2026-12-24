@@ -15,17 +15,25 @@ def test_public_catalog_migration_is_manual_preflight_first_and_confirmed():
     assert "default: preflight" in workflow
     assert "needs: preflight" in workflow
     assert "inputs.confirm_apply == 'yes' && inputs.backup_confirmed == 'yes'" in workflow
-    assert "python -m alembic upgrade 20261222_41" in workflow
+    assert 'python -m alembic upgrade "$TARGET_REVISION"' in workflow
+    assert "20261223_42" in workflow
+    assert "20261104_33" in workflow
     assert "python -m alembic upgrade head" not in workflow
 
 
-def test_public_catalog_automation_has_no_schedule_and_requires_confirmation():
+def test_public_catalog_automation_schedule_is_gated_and_migration_is_manual():
     workflow = (ROOT / ".github/workflows/scheduled-searches.yml").read_text(encoding="utf-8-sig")
 
-    assert "  schedule:" not in workflow
+    assert 'cron: "17 */6 * * *"' in workflow
+    assert 'cron: "31 3 * * *"' in workflow
+    assert 'cron: "47 9 * * *"' in workflow
+    assert "vars.PUBLIC_AUTOMATION_VALIDATED == 'catalog-42-live-verified'" in workflow
+    assert "vars.ENABLE_PUBLIC_AUTOMATION == 'true'" in workflow
     assert "default: no" in workflow
     assert "inputs.confirm_write == 'yes'" in workflow
     assert "catalog_sync" in workflow
+    migration = (ROOT / ".github/workflows/database-migrations.yml").read_text(encoding="utf-8-sig")
+    assert "  schedule:" not in migration
 
 
 def test_public_catalog_migration_uses_official_discovery_head():
@@ -36,7 +44,8 @@ def test_public_catalog_migration_uses_official_discovery_head():
     preflight = (ROOT / "backend/scripts/check_public_catalog_migration.py").read_text(encoding="utf-8-sig")
 
     assert 'down_revision = "20261104_33"' in migration
-    assert 'EXPECTED = "20261104_33"' in preflight
+    assert '"20261104_33": "20261101_32"' in preflight
+    assert '"20261222_41": "20261104_33"' in preflight
 
 
 def test_preflight_accepts_only_official_discovery_revision():
@@ -50,7 +59,21 @@ def test_preflight_accepts_only_official_discovery_revision():
     assert 'down_revision = "20261104_33"' in migration
     check = discovery_migration.read_text(encoding="utf-8-sig")
     assert "for row in bind.execute(sa.select(jobs)).mappings():" in check
-    check_public_catalog_migration.require_expected_revision(["20261104_33"])
-    for incompatible in (["20261101_32"], ["20261222_41"], [], ["20261104_33", "other"]):
-        with pytest.raises(SystemExit, match="Expected exactly revision 20261104_33"):
-            check_public_catalog_migration.require_expected_revision(incompatible)
+    check_public_catalog_migration.require_expected_revision(["20261104_33"], "20261222_41")
+    check_public_catalog_migration.require_expected_revision(["20261222_41"], "20261223_42")
+    check_public_catalog_migration.require_expected_revision(["20261101_32"], "20261104_33")
+    with pytest.raises(SystemExit, match="Revision 20261104_33 must run first.*backfills discovery evidence"):
+        check_public_catalog_migration.require_expected_revision(["20261101_32"], "20261222_41")
+    with pytest.raises(SystemExit, match="Detected Neon revision 20261222_41"):
+        check_public_catalog_migration.require_expected_revision(["20261222_41"], "20261222_41")
+    for revisions, target in (([], "20261223_42"), (["20261222_41", "other"], "20261223_42")):
+        with pytest.raises(SystemExit, match="Detected Neon revision"):
+            check_public_catalog_migration.require_expected_revision(revisions, target)
+
+
+def test_tracking_migration_is_additive_and_owner_scoped():
+    migration = (ROOT / "backend/alembic/versions/20261223_42_public_opportunity_tracking.py").read_text(encoding="utf-8-sig")
+    assert 'down_revision = "20261222_41"' in migration
+    assert 'UniqueConstraint("owner_user_id", "public_opportunity_id"' in migration
+    assert 'ForeignKey("public_opportunities.id", ondelete="CASCADE")' in migration
+    assert 'ForeignKey("jobs.id", ondelete="SET NULL")' in migration

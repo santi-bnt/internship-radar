@@ -8,7 +8,7 @@ import re
 from typing import Any
 from urllib.parse import parse_qsl, urlparse
 
-from sqlalchemy import inspect, select, text
+from sqlalchemy import and_, inspect, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
@@ -287,7 +287,16 @@ def import_public_opportunities(db: Session, payload: dict[str, Any]) -> dict[st
             statement = statement.on_conflict_do_update(
                 index_elements=[table.c.source_key, table.c.external_key, table.c.official_url],
                 set_=update_values,
-                where=table.c.payload_hash != statement.excluded.payload_hash,
+                where=and_(
+                    table.c.payload_hash != statement.excluded.payload_hash,
+                    or_(
+                        table.c.evidence_checked_at.is_(None),
+                        and_(
+                            statement.excluded.evidence_checked_at.is_not(None),
+                            statement.excluded.evidence_checked_at >= table.c.evidence_checked_at,
+                        ),
+                    ),
+                ),
             )
             result = db.execute(statement)
             if result.rowcount == 1:

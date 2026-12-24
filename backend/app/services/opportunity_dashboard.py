@@ -114,6 +114,21 @@ def snapshot(db: Session, job: Job, now: datetime | None = None, record=UNLOADED
         data["status"] = "Closed"
     data["employment_type"] = job.employment_type or data.get("employment_type", "Unknown")
     data["fit_score"], data["fit_reasons"] = fit(data)
+    if job.analysis:
+        analysis = job.analysis
+        data["fit_score"] = round(analysis.effective_score)
+        data["fit_reasons"] = list(dict.fromkeys(
+            (analysis.positive_reasons or []) + (analysis.risk_flags or []) + (analysis.blocker_reasons or [])
+        ))[:8]
+        data["compatibility_level"] = "Strong" if analysis.effective_score >= 75 else "Partial" if analysis.effective_score >= 50 else "Low"
+        data["profile_evaluation"] = {
+            "score": round(analysis.effective_score),
+            "eligibility_status": analysis.eligibility_status,
+            "recommendation": analysis.recommendation,
+            "reasons": data["fit_reasons"],
+            "matched_skills": analysis.matched_skills or [],
+            "missing_required_skills": analysis.missing_required_skills or [],
+        }
     if data.get("compatibility_level") == "Partial":
         # A recruiter-provided senior role is not an admission/ATS score.
         # Show the assessment and explicit gap instead of fabricated precision.
@@ -126,7 +141,7 @@ def snapshot(db: Session, job: Job, now: datetime | None = None, record=UNLOADED
 
 def list_opportunities(db: Session, owner: str) -> list[dict]:
     tracked = select(OpportunityTracking.job_id).where(OpportunityTracking.owner_user_id == owner)
-    jobs = db.scalars(select(Job).where(Job.owner_user_id == owner, or_(Job.opportunity_type == "research", Job.status.in_(["saved", "applied"]), Job.id.in_(tracked))).options(selectinload(Job.applications)).order_by(Job.id.desc())).all()
+    jobs = db.scalars(select(Job).where(Job.owner_user_id == owner, or_(Job.opportunity_type == "research", Job.status.in_(["saved", "applied"]), Job.id.in_(tracked))).options(selectinload(Job.applications), selectinload(Job.analysis)).order_by(Job.id.desc())).all()
     records = {r.job_id: r for r in db.scalars(select(OpportunityTracking).where(OpportunityTracking.owner_user_id == owner))}
     now = datetime.now(timezone.utc)
     return [snapshot(db, job, now, records.get(job.id)) for job in jobs]

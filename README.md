@@ -796,33 +796,42 @@ Fetched HTML is converted to text and never executed. Source terms, robots polic
   user's computer.
 - **GitHub:** pushes to `main` trigger Render and Vercel deployments.
 
-The repository contains `.github/workflows/scheduled-searches.yml`. Its
-scheduled trigger is paused until the production schema and catalog import have
-been verified; manual dispatch remains available for controlled setup. Once
-enabled, it runs four high-priority discovery batches per day, one general
-discovery batch daily, and one daily revalidation batch (all UTC). GitHub Actions concurrency prevents
-workflow overlap, and the application requires a separate `AUTOMATION_USER_ID`;
-it fails closed if that identity or its existing profile/source configuration is
-missing. The workflow never calls `init_db()`, seeds a profile, uses the primary
-account as a fallback, sends email, or runs personal import tools.
+The repository contains `.github/workflows/scheduled-searches.yml`. It defines
+four high-priority discovery batches per day, one general discovery batch daily,
+and one daily revalidation batch (all UTC), but scheduled jobs require the
+repository variables `PUBLIC_AUTOMATION_VALIDATED=catalog-42-live-verified` and
+`ENABLE_PUBLIC_AUTOMATION=true`. Leave both unset/false until Neon is migrated,
+the initial catalog import is verified, and the production API passes checks. The CLI fails closed unless Neon is PostgreSQL at Alembic revision `20261223_42`; it never
+falls back to runner-local SQLite. GitHub Actions concurrency prevents workflow
+overlap, and the application uses a separate `AUTOMATION_USER_ID`. It never
+calls `init_db()`, uses the primary account as an automation identity, sends
+email, or runs personal import tools.
 
-The public automation workflow currently has no scheduled trigger. Every
-database-writing dispatch requires `confirm_write=yes`. Existing candidate-
-specific manual tasks remain available behind that same confirmation; the
-legacy `prepare_only` task was moved to the separately guarded migration
-workflow, which requires a passing preflight and explicit backup confirmation.
+Manual database-writing dispatches require `confirm_write=yes`. The public
+catalog sync is idempotent. Existing candidate-specific manual tasks remain
+available behind that same confirmation; the legacy `prepare_only` task was
+moved to the separately guarded migration workflow, which requires a passing
+preflight and explicit backup confirmation.
 
 The checked-in `backend/public_opportunities.json` is an allowlisted, sanitized
 catalog exported from the isolated review database. Its current checked-in
 snapshot has 1,412 rows (1,224 Industry, 187 Research, 1 AI fellowship) from
 1,418 source/external/URL identity groups. Six unique groups (11 source rows)
 were excluded for unsafe URLs or private-source markers. The loader writes only to
-`public_opportunities`, a table with no owner column or foreign keys to personal
-tables. Import validates columns, unique identity, privacy markers, URL safety,
-role privileges, and payload hashes before its transaction. It uses
-`ON CONFLICT` and is idempotent. Records with no safe HTTPS URL are excluded;
-contact details in descriptions are redacted. Re-export and review the catalog
-before changing it.
+`public_opportunities`, a shared table with no owner column or foreign keys to personal tables. The existing Opportunities API
+projects these rows into the current dashboard and joins a private
+`public_opportunity_tracking` overlay by authenticated owner. Favorites, notes,
+and application state remain per-user. Affinity and work eligibility are
+calculated from each authenticated user's profile using the existing scoring
+service; a manual score is not required. A private `Job` is created only
+when a user applies, so existing application and CV workflows remain intact
+without copying all 1,412 shared opportunities into every user's data. Import
+validates columns, unique identity, privacy markers, URL safety, role
+privileges, and payload hashes before its transaction. It uses `ON CONFLICT`
+and is idempotent. Records with no safe HTTPS URL are excluded; contact details
+in descriptions are redacted. Mexico is a first-class Opportunities filter;
+the reviewed snapshot contains 44 Mexico rows and 26 Guadalajara/Jalisco
+location matches.
 
 GitHub Actions repository configuration:
 
@@ -834,20 +843,26 @@ GitHub Actions repository configuration:
 - Secret `PRIMARY_USER_ID`: the stable personal owner ID, used only as a
   deny-list comparison to reject accidental equality with `AUTOMATION_USER_ID`.
 
-Before enabling Actions, verify Neon is the intended database, that its Alembic
-revision is `20261104_33`, and that the Neon role has schema creation permission
-for the one-time migration. The migration workflow is manual only; it must not
-run until those checks pass. After the migration, the scheduled workflow checks
-the public table shape and requires `SELECT`, `INSERT`, and `UPDATE` only on
-that catalog table before importing. If the live schema is at another revision,
-stop and reconcile it separately; do not stamp or run the full historical chain
-blindly.
+The migration workflow remains manual only. It supports three reviewed additive
+steps: revision `20261104_33` requires exact predecessor `20261101_32`; revision
+`20261222_41` requires exact predecessor `20261104_33`; revision `20261223_42`
+requires exact predecessor `20261222_41`. Each invocation runs a read-only,
+target-specific preflight first; migration additionally requires
+`confirm_apply=yes` and `backup_confirmed=yes`. Revision 33 adds source and
+description history for existing jobs without rewriting jobs, profiles, CVs or
+applications. Revision 42 adds owner-scoped tracking and lazy linkage to
+existing personal Jobs. No migration runs on push, pull request or schedule. If
+the live schema is at another revision or has partial target tables, stop and
+reconcile it separately; do not stamp or run the full historical chain blindly.
 
-From **Actions > Public opportunity automation > Run workflow**, choose
-`catalog_sync` to execute the first idempotent import. Then enable scheduled
-runs. The schedule is six runs per day at most (four priority batches plus
-one general and one verification), with a 10-minute job timeout and no Render
-scheduler. The scheduled ceiling is 1,860 standard Linux runner minutes in a
+First run the migration workflow for the exact database revision: if Neon is
+at 32, apply 33; then apply 41 and 42 in separate confirmed runs. If it is
+already at 33, apply 41 and 42. Run `catalog_sync` after revision 42 so the CLI
+verifies the final PostgreSQL schema, then deploy Render and Vercel. Set `PUBLIC_AUTOMATION_VALIDATED=catalog-42-live-verified` and then
+`ENABLE_PUBLIC_AUTOMATION=true` only after deployment and API verification to
+start the autonomous schedules. The schedule is six runs per day at most (four
+priority batches plus one general and one verification), with a 10-minute job
+timeout and no Render scheduler. The scheduled ceiling is 1,860 standard Linux runner minutes in a
 31-day month. GitHub Free currently includes $12 of Actions compute, equivalent
 to about 2,000 minutes on a standard Linux runner; other workflows and manual
 runs share that allowance. Neon Free currently includes 100 CU-hours, 1 GB

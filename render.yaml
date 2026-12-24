@@ -10,6 +10,8 @@ services:
     envVars:
       - key: ENVIRONMENT
         value: production
+      - key: DATABASE_URL
+        sync: false
       - key: SCHEDULER_ENABLED
         value: "false"
       - key: SEARCH_SCHEDULER_ENABLED

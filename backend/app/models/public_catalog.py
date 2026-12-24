@@ -1,7 +1,7 @@
 """Shared public opportunity catalog, separate from candidate-owned records."""
 from datetime import date, datetime, timezone
 
-from sqlalchemy import Date, DateTime, Index, JSON, String, Text
+from sqlalchemy import Date, DateTime, ForeignKey, Index, JSON, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.session import Base
@@ -38,3 +38,20 @@ class PublicOpportunity(Base):
     evidence_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     imported_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+
+class PublicOpportunityTracking(Base):
+    """Private, owner-scoped assessment and actions for a shared posting."""
+    __tablename__ = "public_opportunity_tracking"
+    __table_args__ = (
+        UniqueConstraint("owner_user_id", "public_opportunity_id", name="uq_public_tracking_owner_opportunity"),
+        Index("ix_public_opportunity_tracking_owner_user_id", "owner_user_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    owner_user_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    public_opportunity_id: Mapped[int] = mapped_column(ForeignKey("public_opportunities.id", ondelete="CASCADE"), nullable=False)
+    materialized_job_id: Mapped[int | None] = mapped_column(ForeignKey("jobs.id", ondelete="SET NULL"), nullable=True, unique=True)
+    details: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
