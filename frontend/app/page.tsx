@@ -41,6 +41,7 @@ import type {
   SearchRun,
   Stats,
   Profile,
+  OpportunitySummaryItem,
 } from "@/lib/types";
 
 type StartupState = "starting" | "retrying" | "ready" | "error";
@@ -62,6 +63,11 @@ const emptyStats: Stats = {
   latest_search_status: null,
   latest_search_progress: null,
   latest_search_errors: "",
+  opportunity_catalog: {
+    total_unique: 0, private_unique: 0, shared_unique: 0, by_country: {}, by_category: {},
+    guadalajara_zmg: 0, public_verified_open: 0, public_unknown_status_or_evidence: 0,
+    favorites: 0, best_matches: [], recent: [],
+  },
 };
 
 const emptyJobs = (pageSize: number): JobPage => ({ items: [], total: 0, page: 1, page_size: pageSize });
@@ -265,6 +271,9 @@ export default function DashboardPage() {
     { label: "Needs verification", value: stats.needs_verification, icon: Radar, tone: "violet" },
     { label: "Not eligible", value: stats.not_eligible, icon: CircleSlash2, tone: "red" },
   ];
+  const catalog = stats.opportunity_catalog;
+  const catalogNumber = (value: number | undefined) => loading ? "—" : (value ?? 0).toLocaleString();
+  const summaryLink = (item: OpportunitySummaryItem) => item.id < 0 ? `/opportunities/${item.id}` : `/jobs/${item.id}`;
 
   return (
     <>
@@ -312,6 +321,31 @@ export default function DashboardPage() {
             <div><strong>{loading ? "—" : value}</strong><span>{label}</span></div>
           </div>
         ))}
+      </section>
+
+      <section className="catalog-dashboard content-section" aria-labelledby="catalog-dashboard-title">
+        <div className="section-heading">
+          <div><p className="eyebrow">Unified opportunity source</p><h2 id="catalog-dashboard-title">Opportunity landscape</h2><p>Shared public postings and your own tracked opportunities, deduplicated for this view.</p></div>
+          <Link className="button secondary" href="/opportunities">Browse all opportunities</Link>
+        </div>
+        <div className="catalog-metrics">
+          <div><strong>{catalogNumber(catalog.total_unique)}</strong><span>Unique opportunities</span></div>
+          <div><strong>{catalogNumber(catalog.by_country.Mexico)}</strong><span>Mexico</span></div>
+          <div><strong>{catalogNumber(catalog.guadalajara_zmg)}</strong><span>Guadalajara ZMG</span></div>
+          <div><strong>{catalogNumber(catalog.by_country["United States"])}</strong><span>United States</span></div>
+          <div><strong>{catalogNumber(catalog.by_country.Canada)}</strong><span>Canada</span></div>
+          <div><strong>{catalogNumber(catalog.by_category.Industry)}</strong><span>Industry</span></div>
+          <div><strong>{catalogNumber(catalog.by_category.Research)}</strong><span>Research</span></div>
+          <div><strong>{catalogNumber(catalog.public_verified_open)}</strong><span>Verified open</span></div>
+          <div><strong>{catalogNumber(catalog.public_unknown_status_or_evidence)}</strong><span>Pending verification</span></div>
+          <div><strong>{catalogNumber(catalog.favorites)}</strong><span>Your favorites</span></div>
+          <div><strong>{catalogNumber(stats.applications)}</strong><span>Your applications</span></div>
+        </div>
+        <div className="catalog-highlights">
+          <div><h3>Best profile matches</h3>{catalog.best_matches.length ? catalog.best_matches.map((item) => <Link key={`${item.id}:${item.official_url}`} href={summaryLink(item)}><strong>{item.program}</strong><span>{item.organization} · {item.country} · {item.fit_score === null ? "Review profile" : `${item.fit_score}/100`} · {item.eligibility_status}</span></Link>) : <p className="muted">No opportunities are available yet.</p>}</div>
+          <div><h3>Recently added</h3>{catalog.recent.length ? catalog.recent.map((item) => <Link key={`${item.id}:${item.official_url}`} href={summaryLink(item)}><strong>{item.program}</strong><span>{item.organization} · {item.country} · {item.status}</span></Link>) : <p className="muted">No recent opportunities.</p>}</div>
+        </div>
+        <p className="muted">Unknown posting status is shown as pending and is excluded from verified open counts.</p>
       </section>
 
       <CurrentResultsFilters value={resultFilters} onChange={setResultFilters} />

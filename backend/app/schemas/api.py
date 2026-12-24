@@ -823,6 +823,33 @@ class EmailActionResult(BaseModel):
     provider: str
 
 
+class OpportunitySummaryItem(BaseModel):
+    id: int
+    program: str
+    organization: str
+    country: str
+    city: str
+    program_type: str
+    status: str
+    fit_score: int | None = None
+    eligibility_status: str = "UNKNOWN"
+    official_url: str = ""
+
+
+class OpportunityCatalogSummaryRead(BaseModel):
+    total_unique: int
+    private_unique: int
+    shared_unique: int
+    by_country: dict[str, int]
+    by_category: dict[str, int]
+    guadalajara_zmg: int
+    public_verified_open: int
+    public_unknown_status_or_evidence: int
+    favorites: int
+    best_matches: list[OpportunitySummaryItem]
+    recent: list[OpportunitySummaryItem]
+
+
 class StatsRead(BaseModel):
     total_jobs: int
     new_jobs: int
@@ -840,6 +867,7 @@ class StatsRead(BaseModel):
     latest_search_status: str | None = None
     latest_search_progress: str | None = None
     latest_search_errors: str = ""
+    opportunity_catalog: OpportunityCatalogSummaryRead
 
 
 class ResumeSkillGroup(BaseModel):

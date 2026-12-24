@@ -40,10 +40,10 @@ export type Filters = Record<string, string>;
 const normalize = (s: string) => s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
 const europe = new Set(["switzerland", "germany", "france", "united kingdom", "uk", "netherlands", "belgium", "spain", "italy", "sweden", "norway", "denmark", "finland", "austria", "ireland", "portugal", "poland", "czechia", "czech republic", "greece", "hungary", "romania", "iceland", "luxembourg", "estonia", "latvia", "lithuania", "slovenia", "slovakia", "croatia", "bulgaria", "cyprus", "malta", "serbia", "ukraine", "turkey"]);
 export function countryGroup(country: string): string {
-  const key = normalize(country);
-  if (["united states", "united states of america", "usa", "us"].includes(key)) return "United States";
-  if (key === "canada") return "Canada";
-  if (key === "mexico") return "Mexico";
+  const key = normalize(country).trim().replace(/\s+/g, " ");
+  if (["united states", "united states of america", "usa", "us", "u.s.", "u.s.a."].includes(key)) return "United States";
+  if (["canada", "ca"].includes(key)) return "Canada";
+  if (["mexico", "mx"].includes(key)) return "Mexico";
   return europe.has(key) ? "Europe" : "Other";
 }
 export function filterOpportunities(values: Opportunity[], query: string, filters: Filters, sort: string): Opportunity[] {

@@ -393,6 +393,19 @@ textarea:focus-visible {
   margin-bottom: 30px;
 }
 
+.catalog-dashboard { padding: 20px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+.catalog-dashboard > .section-heading { margin-top: 0; }
+.catalog-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(118px, 1fr)); gap: 9px; margin: 18px 0; }
+.catalog-metrics > div { display: grid; gap: 4px; min-width: 0; padding: 12px; border: 1px solid var(--line); border-radius: 6px; }
+.catalog-metrics strong { font-size: 21px; font-variant-numeric: tabular-nums; }
+.catalog-metrics span, .catalog-highlights a span { color: var(--muted); font-size: 11px; }
+.catalog-highlights { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; margin: 22px 0 12px; }
+.catalog-highlights > div { display: grid; align-content: start; gap: 8px; min-width: 0; }
+.catalog-highlights h3 { margin: 0 0 4px; font-size: 14px; }
+.catalog-highlights a { display: grid; gap: 4px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px; color: var(--ink); text-decoration: none; }
+.catalog-highlights a:hover { border-color: var(--green); }
+.catalog-highlights a strong, .catalog-highlights a span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 .stat-card {
   display: flex;
   min-width: 0;
@@ -1893,6 +1906,7 @@ textarea {
   .stats-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
+  .catalog-highlights { grid-template-columns: 1fr; }
 
   .source-form {
     grid-template-columns: repeat(2, minmax(0, 1fr));

@@ -1368,7 +1368,7 @@ def get_application_readiness(
     db: Session = Depends(get_db),
 ) -> ApplicationReadinessRead:
     job = db.scalar(
-        select(Job).where(Job.id == job_id).options(joinedload(Job.analysis))
+        select(Job).where(Job.id == job_id, Job.owner_user_id == user_id).options(joinedload(Job.analysis))
     )
     if not job:
         raise HTTPException(status_code=404, detail="Job not found.")
@@ -1444,7 +1444,7 @@ def create_application_session(
 def _create_application_session(job_id, payload, user_id, db, talent_context=None):
     expire_past_deadline_jobs(db)
     job = talent_context or db.scalar(
-        _job_with_candidate_override(select(Job).where(Job.id == job_id), user_id)
+        _job_with_candidate_override(select(Job).where(Job.id == job_id, Job.owner_user_id == user_id), user_id)
     )
     if not job:
         raise HTTPException(status_code=404, detail="Job not found.")
@@ -2147,6 +2147,7 @@ def list_jobs(
             detail=f"Unsupported job status: {', '.join(sorted(invalid_statuses))}",
         )
     filters = [
+        Job.owner_user_id == user_id,
         Job.discovery_status.not_in(hidden_statuses),
         Job.status.in_(requested_statuses),
     ]
@@ -2500,15 +2501,18 @@ def get_search_run(
 
 
 @app.post("/api/jobs/analyze-all")
-def analyze_all_jobs(db: Session = Depends(get_db)) -> dict[str, int]:
+def analyze_all_jobs(
+    user_id: str = Depends(require_private_api),
+    db: Session = Depends(get_db),
+) -> dict[str, int]:
     expire_past_deadline_jobs(db)
-    profile = db.scalar(select(UserProfile).limit(1))
+    profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == user_id))
     if not profile:
         raise HTTPException(status_code=404, detail="Profile not found")
     jobs = list(
         db.scalars(
             select(Job)
-            .where(Job.status.in_(ACTIVE_JOB_STATUSES))
+            .where(Job.owner_user_id == user_id, Job.status.in_(ACTIVE_JOB_STATUSES))
             .options(joinedload(Job.analysis))
         )
     )
@@ -2553,7 +2557,7 @@ def get_job(
     db: Session = Depends(get_db),
 ) -> Job:
     expire_past_deadline_jobs(db)
-    job = db.scalar(_job_with_candidate_override(select(Job).where(Job.id == job_id), user_id))
+    job = db.scalar(_job_with_candidate_override(select(Job).where(Job.id == job_id, Job.owner_user_id == user_id), user_id))
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     if job.analysis:
@@ -2999,7 +3003,7 @@ def generated_resume_tex(
 
 @app.post("/api/jobs/{job_id}/analyze", response_model=JobRead)
 def analyze_one_job(job_id: int, user_id: str = Depends(require_private_api), db: Session = Depends(get_db)) -> Job:
-    job = db.scalar(select(Job).where(Job.id == job_id).options(joinedload(Job.analysis)))
+    job = db.scalar(select(Job).where(Job.id == job_id, Job.owner_user_id == user_id).options(joinedload(Job.analysis)))
     profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == user_id))
     if not job or not profile:
         raise HTTPException(status_code=404, detail="Job or profile not found")
@@ -3099,11 +3103,15 @@ async def recheck_job(
 
 
 @app.get("/api/applications", response_model=list[ApplicationRead])
-def list_applications(db: Session = Depends(get_db)) -> list[Application]:
+def list_applications(
+    user_id: str = Depends(require_private_api),
+    db: Session = Depends(get_db),
+) -> list[Application]:
     return list(
         db.scalars(
             select(Application)
-            .options(joinedload(Application.job))
+            .where(Application.owner_user_id == user_id)
+            .options(joinedload(Application.job.and_(Job.owner_user_id == user_id)))
             .order_by(Application.updated_at.desc())
         ).unique()
     )
@@ -3111,7 +3119,7 @@ def list_applications(db: Session = Depends(get_db)) -> list[Application]:
 
 @app.post("/api/applications", response_model=ApplicationRead, status_code=status.HTTP_201_CREATED)
 def create_application(payload: ApplicationCreate, user_id: str = Depends(require_private_api), db: Session = Depends(get_db)) -> Application:
-    job = db.get(Job, payload.job_id)
+    job = db.scalar(select(Job).where(Job.id == payload.job_id, Job.owner_user_id == user_id))
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     previous_job_status = job.status
@@ -3130,7 +3138,7 @@ def create_application(payload: ApplicationCreate, user_id: str = Depends(requir
     db.add(application)
     db.commit()
     saved_application = db.scalar(
-        select(Application).where(Application.id == application.id).options(joinedload(Application.job))
+        select(Application).where(Application.id == application.id, Application.owner_user_id == user_id).options(joinedload(Application.job))
     )
     if saved_application:
         _send_follow_up_safely(db, saved_application)
@@ -3141,14 +3149,17 @@ def create_application(payload: ApplicationCreate, user_id: str = Depends(requir
 def update_application(
     application_id: int,
     payload: ApplicationUpdate,
+    user_id: str = Depends(require_private_api),
     db: Session = Depends(get_db),
 ) -> Application:
     application = db.scalar(
         select(Application)
-        .where(Application.id == application_id)
-        .options(joinedload(Application.job))
+        .where(Application.id == application_id, Application.owner_user_id == user_id)
+        .options(joinedload(Application.job.and_(Job.owner_user_id == user_id)))
     )
     if not application:
+        raise HTTPException(status_code=404, detail="Application not found")
+    if application.job is not None and application.job.owner_user_id != user_id:
         raise HTTPException(status_code=404, detail="Application not found")
     changes = payload.model_dump(exclude_unset=True)
     if "applied_at" in changes and changes["applied_at"] is None and application.applied_at is not None:
@@ -3211,14 +3222,14 @@ def mark_job_applied(
     db: Session = Depends(get_db),
 ) -> JobLifecycleActionRead:
     job = db.scalar(
-        select(Job).where(Job.id == job_id).options(joinedload(Job.analysis))
+        select(Job).where(Job.id == job_id, Job.owner_user_id == user_id).options(joinedload(Job.analysis))
     )
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     if job.status == "applied":
         application = db.scalar(
             select(Application)
-            .where(Application.job_id == job.id)
+            .where(Application.job_id == job.id, Application.owner_user_id == user_id)
             .order_by(Application.updated_at.desc())
             .options(joinedload(Application.job))
             .limit(1)
@@ -3249,7 +3260,7 @@ def mark_job_applied(
     )
     application = db.scalar(
         select(Application)
-        .where(Application.job_id == job.id)
+        .where(Application.job_id == job.id, Application.owner_user_id == user_id)
         .order_by(Application.updated_at.desc())
         .limit(1)
     )
@@ -3277,11 +3288,11 @@ def mark_job_applied(
     db.commit()
 
     job = db.scalar(
-        select(Job).where(Job.id == job_id).options(joinedload(Job.analysis))
+        select(Job).where(Job.id == job_id, Job.owner_user_id == user_id).options(joinedload(Job.analysis))
     )
     application = db.scalar(
         select(Application)
-        .where(Application.id == application.id)
+        .where(Application.id == application.id, Application.owner_user_id == user_id)
         .options(joinedload(Application.job))
     )
     return JobLifecycleActionRead(
@@ -3304,11 +3315,11 @@ def _previous_job_status(application: Application | None) -> Literal["active", "
 def undo_job_applied(
     job_id: int,
     payload: UndoAppliedPayload | None = None,
-    _: str = Depends(require_private_api),
+    user_id: str = Depends(require_private_api),
     db: Session = Depends(get_db),
 ) -> JobLifecycleActionRead:
     job = db.scalar(
-        select(Job).where(Job.id == job_id).options(joinedload(Job.analysis))
+        select(Job).where(Job.id == job_id, Job.owner_user_id == user_id).options(joinedload(Job.analysis))
     )
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
@@ -3317,7 +3328,7 @@ def undo_job_applied(
 
     application = db.scalar(
         select(Application)
-        .where(Application.job_id == job.id, Application.status == "Applied")
+        .where(Application.job_id == job.id, Application.owner_user_id == user_id, Application.status == "Applied")
         .order_by(Application.updated_at.desc())
         .limit(1)
     )
@@ -3332,12 +3343,12 @@ def undo_job_applied(
     db.commit()
 
     job = db.scalar(
-        select(Job).where(Job.id == job_id).options(joinedload(Job.analysis))
+        select(Job).where(Job.id == job_id, Job.owner_user_id == user_id).options(joinedload(Job.analysis))
     )
     if application:
         application = db.scalar(
             select(Application)
-            .where(Application.id == application.id)
+            .where(Application.id == application.id, Application.owner_user_id == user_id)
             .options(joinedload(Application.job))
         )
     return JobLifecycleActionRead(
@@ -3351,11 +3362,11 @@ def undo_job_applied(
 @app.post("/api/jobs/{job_id}/restore", response_model=JobRead)
 def restore_job(
     job_id: int,
-    _: str = Depends(require_private_api),
+    user_id: str = Depends(require_private_api),
     db: Session = Depends(get_db),
 ) -> Job:
     job = db.scalar(
-        select(Job).where(Job.id == job_id).options(joinedload(Job.analysis))
+        select(Job).where(Job.id == job_id, Job.owner_user_id == user_id).options(joinedload(Job.analysis))
     )
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
@@ -3372,7 +3383,7 @@ def restore_job(
             detail="Correct or remove the past application deadline before restoring this job.",
         )
     latest_application = db.scalar(
-        select(Application).where(Application.job_id == job.id).order_by(Application.updated_at.desc()).limit(1)
+        select(Application).where(Application.job_id == job.id, Application.owner_user_id == user_id).order_by(Application.updated_at.desc()).limit(1)
     )
     job.status = (
         "applied" if latest_application and latest_application.status in {"Applied", "Interview", "Rejected", "Offer"}
@@ -3389,11 +3400,11 @@ def restore_job(
 @app.post("/api/jobs/{job_id}/archive", response_model=JobRead)
 def archive_job(
     job_id: int,
-    _: str = Depends(require_private_api),
+    user_id: str = Depends(require_private_api),
     db: Session = Depends(get_db),
 ) -> Job:
     job = db.scalar(
-        select(Job).where(Job.id == job_id).options(joinedload(Job.analysis))
+        select(Job).where(Job.id == job_id, Job.owner_user_id == user_id).options(joinedload(Job.analysis))
     )
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
@@ -3409,6 +3420,7 @@ def archive_job(
 def delete_application(
     application_id: int,
     confirm: bool = Query(default=False),
+    user_id: str = Depends(require_private_api),
     db: Session = Depends(get_db),
 ) -> Response:
     if not confirm:
@@ -3416,7 +3428,7 @@ def delete_application(
             status_code=409,
             detail="Permanent deletion requires confirm=true. Use status changes or archive to preserve history.",
         )
-    application = db.get(Application, application_id)
+    application = db.scalar(select(Application).where(Application.id == application_id, Application.owner_user_id == user_id))
     if not application:
         raise HTTPException(status_code=404, detail="Application not found")
     db.delete(application)
@@ -3605,11 +3617,13 @@ def delete_source(source_id: int, db: Session = Depends(get_db)) -> Response:
 @app.get("/api/notifications", response_model=list[NotificationRead])
 def list_notifications(
     limit: int = Query(default=50, ge=1, le=200),
+    user_id: str = Depends(require_private_api),
     db: Session = Depends(get_db),
 ) -> list[Notification]:
     return list(
         db.scalars(
             select(Notification)
+            .where(Notification.owner_user_id == user_id)
             .order_by(Notification.created_at.desc())
             .limit(limit)
         )
@@ -3733,6 +3747,7 @@ def get_stats(
     if not settings.demo_feed_enabled:
         hidden_statuses.append("demo")
     visible_filters = [
+        Job.owner_user_id == user_id,
         Job.discovery_status.not_in(hidden_statuses),
         Job.status.in_(ACTIVE_JOB_STATUSES),
     ]
@@ -3789,6 +3804,8 @@ def get_stats(
             .limit(1)
         )
     )
+    from app.services.shared_opportunities import summary_for_owner
+
     return StatsRead(
         total_jobs=db.scalar(select(func.count(Job.id)).where(visible_jobs)) or 0,
         new_jobs=db.scalar(
@@ -3824,12 +3841,15 @@ def get_stats(
             )
         )
         or 0,
-        applications=db.scalar(select(func.count(Application.id))) or 0,
+        applications=db.scalar(
+            select(func.count(Application.id)).where(Application.owner_user_id == user_id)
+        ) or 0,
         last_update=last_completed_run.completed_at if last_completed_run else None,
         latest_search_id=latest_run.id if latest_run else None,
         latest_search_status=latest_run.status if latest_run else None,
         latest_search_progress=latest_run.progress_status if latest_run else None,
         latest_search_errors=latest_run.safe_error_summary if latest_run else "",
+        opportunity_catalog=summary_for_owner(db, user_id),
     )
 
 

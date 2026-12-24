@@ -35,6 +35,9 @@ describe("saved opportunity search", () => {
     expect(countryGroup("Switzerland")).toBe("Europe");
     expect(countryGroup("Mexico")).toBe("Mexico");
     expect(countryGroup("México")).toBe("Mexico");
+    expect(countryGroup(" MX ")).toBe("Mexico");
+    expect(countryGroup("U.S.")).toBe("United States");
+    expect(countryGroup(" CA ")).toBe("Canada");
     expect(safeWebsite("javascript:alert(1)")).toBeUndefined();
     expect(safeWebsite("https://eee.epfl.ch/")).toBe("https://eee.epfl.ch/");
   });
