@@ -2,6 +2,8 @@ from pathlib import Path
 import re
 
 import pytest
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 
 from scripts import check_public_catalog_migration
 
@@ -19,6 +21,13 @@ def test_public_catalog_migration_is_manual_preflight_first_and_confirmed():
     assert 'python -m alembic upgrade "$TARGET_REVISION"' in workflow
     assert "20261223_42" in workflow
     assert "20261104_33" in workflow
+    assert "Read-only Neon revision and schema audit" in workflow
+    assert "inputs.mode == 'audit'" in workflow
+    assert "scripts.dump_neon_schema_readonly" in workflow
+    assert "verify_public_catalog_migration_clone" in workflow
+    assert "TEST_PSQL_URL: postgresql://" in workflow
+    assert 'psql "$TEST_PSQL_URL"' in workflow
+    assert "image: postgres:18" in workflow
     assert "python -m alembic upgrade head" not in workflow
 
 
@@ -70,19 +79,40 @@ def test_public_catalog_automation_schedule_is_gated_and_migration_is_manual():
     assert "  schedule:" not in migration
 
 
-def test_public_catalog_migration_uses_official_discovery_head():
+def test_public_catalog_migration_keeps_the_neon_40_lineage():
     migration = (
         ROOT
         / "backend/alembic/versions/20261222_41_public_opportunities.py"
     ).read_text(encoding="utf-8-sig")
     preflight = (ROOT / "backend/scripts/check_public_catalog_migration.py").read_text(encoding="utf-8-sig")
 
-    assert 'down_revision = "20261104_33"' in migration
-    assert '"20261104_33": "20261101_32"' in preflight
-    assert '"20261222_41": "20261104_33"' in preflight
+    assert 'down_revision = "20261112_40"' in migration
+    assert '"20261104_33": {"20261101_32"}' in preflight
+    assert '"20261222_41": {"20261104_33", "20261112_40"}' in preflight
 
 
-def test_preflight_accepts_only_official_discovery_revision():
+def test_alembic_has_one_linear_head_through_revision_42():
+    config = Config(str(ROOT / "backend/alembic.ini"))
+    config.set_main_option("script_location", str(ROOT / "backend/alembic"))
+    scripts = ScriptDirectory.from_config(config)
+
+    assert scripts.get_heads() == ["20261223_42"]
+    expected_chain = {
+        "20261109_34": "20261104_33",
+        "20261110_35": "20261109_34",
+        "20261110_36": "20261110_35",
+        "20261110_37": "20261110_36",
+        "20261112_38": "20261110_37",
+        "20261112_39": "20261112_38",
+        "20261112_40": "20261112_39",
+        "20261222_41": "20261112_40",
+        "20261223_42": "20261222_41",
+    }
+    for revision, parent in expected_chain.items():
+        assert scripts.get_revision(revision).down_revision == parent
+
+
+def test_preflight_accepts_schema_equivalent_revision_33_or_40_for_catalog():
     migration = (
         ROOT
         / "backend/alembic/versions/20261222_41_public_opportunities.py"
@@ -90,10 +120,11 @@ def test_preflight_accepts_only_official_discovery_revision():
     discovery_migration = ROOT / "backend/alembic/versions/20261104_33_discovery_evidence.py"
 
     assert discovery_migration.exists()
-    assert 'down_revision = "20261104_33"' in migration
+    assert 'down_revision = "20261112_40"' in migration
     check = discovery_migration.read_text(encoding="utf-8-sig")
     assert "for row in bind.execute(sa.select(jobs)).mappings():" in check
     check_public_catalog_migration.require_expected_revision(["20261104_33"], "20261222_41")
+    check_public_catalog_migration.require_expected_revision(["20261112_40"], "20261222_41")
     check_public_catalog_migration.require_expected_revision(["20261222_41"], "20261223_42")
     check_public_catalog_migration.require_expected_revision(["20261101_32"], "20261104_33")
     with pytest.raises(SystemExit, match="Revision 20261104_33 must run first.*backfills discovery evidence"):
