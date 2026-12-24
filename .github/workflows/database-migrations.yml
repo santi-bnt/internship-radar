@@ -95,7 +95,7 @@ jobs:
       - name: Prepare the empty local clone schema
         run: >-
           psql "$TEST_PSQL_URL" --set ON_ERROR_STOP=1
-          --command "DROP SCHEMA public CASCADE; CREATE SCHEMA public"
+          --command "DROP SCHEMA public CASCADE"
       - name: Load schema-only copy into isolated PostgreSQL
         run: psql "$TEST_PSQL_URL" --set ON_ERROR_STOP=1 --file "$RUNNER_TEMP/neon-public-schema.sql"
       - name: Set the observed revision on the schema-only test copy
