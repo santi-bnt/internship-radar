@@ -31,12 +31,23 @@ The workflow's `audit` mode is strictly read-only against Neon. It verifies
 exactly one revision-40 row, rejects either catalog table if it already exists,
 compares modeled tables/columns/types/nullability/indexes/foreign keys/unique
 constraints/check constraints, captures a schema fingerprint including legacy
-server defaults, and rejects unexpected non-internal triggers. It then uses
+server defaults, and rejects unexpected non-internal triggers. It accounts for
+two specific historical differences: revision 18 created
+`uq_company_resume_version` as a unique index while the current model expresses
+the same columns as a `UniqueConstraint`; and the legacy database lacks the
+non-unique performance index `jobs.ix_jobs_application_url_status`, for which
+no historical Alembic migration exists. The audit reports that missing index
+as a known exact-model difference and does not add it. Neither catalog
+migration reads or modifies `jobs`; a schema-only clone must show both
+differences unchanged after upgrade. Any other schema mismatch is a stop.
+It then uses
 `pg_dump --schema-only` to load an ephemeral PostgreSQL copy, marks only that
 copy at the observed revision 40, and runs the proposed migrations there. It
 checks that every pre-existing structural fingerprint, including defaults,
-remains identical and validates the two new tables. The dump contains no user
-rows, and neither profile nor opportunity rows are selected from Neon.
+remains identical and validates the two new tables. The audit will report
+`migration_compatible=true`, while `modeled_schema_matches=false` for the
+missing optional index. The dump contains no user rows, and neither profile
+nor opportunity rows are selected from Neon.
 
 SQLAlchemy client-side defaults and historical database server defaults are
 not interchangeable. The model comparison therefore does not call a legacy

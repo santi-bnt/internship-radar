@@ -8,7 +8,7 @@ import json
 
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
-from sqlalchemy import CheckConstraint, MetaData, inspect, text
+from sqlalchemy import CheckConstraint, Index, MetaData, inspect, text
 from sqlalchemy.engine import Engine, make_url
 
 from app import models  # noqa: F401 - register all mapped tables
@@ -18,6 +18,7 @@ from app.db.session import Base, engine
 
 LEGACY_REVISION = "20261112_40"
 PUBLIC_CATALOG_TABLES = {"public_opportunities", "public_opportunity_tracking"}
+KNOWN_OPTIONAL_INDEX = ("jobs", "ix_jobs_application_url_status", ("application_url_status",))
 
 
 def expected_revision_40_metadata() -> MetaData:
@@ -25,7 +26,18 @@ def expected_revision_40_metadata() -> MetaData:
     expected = MetaData()
     for table in Base.metadata.tables.values():
         if table.name not in PUBLIC_CATALOG_TABLES:
-            table.to_metadata(expected)
+            copied = table.to_metadata(expected)
+            if copied.name == "generated_resumes":
+                # Revision 18 created this as a unique index. The newer model
+                # represents the same invariant as a UniqueConstraint.
+                constraint = next(
+                    item
+                    for item in copied.constraints
+                    if item.name == "uq_company_resume_version"
+                )
+                column_names = [column.name for column in constraint.columns]
+                copied.constraints.remove(constraint)
+                Index("uq_company_resume_version", *(copied.c[name] for name in column_names), unique=True)
     return expected
 
 
@@ -179,6 +191,30 @@ def audit_revision_40_schema(
             )
 
         expected_metadata = expected_revision_40_metadata()
+        known_differences: list[str] = []
+        jobs_table = expected_metadata.tables.get(KNOWN_OPTIONAL_INDEX[0])
+        if jobs_table is not None:
+            expected_index = next(
+                (
+                    index
+                    for index in jobs_table.indexes
+                    if index.name == KNOWN_OPTIONAL_INDEX[1]
+                ),
+                None,
+            )
+            actual_indexes = inspector.get_indexes(KNOWN_OPTIONAL_INDEX[0], schema=schema_name)
+            actual_named = next(
+                (index for index in actual_indexes if index.get("name") == KNOWN_OPTIONAL_INDEX[1]),
+                None,
+            )
+            if expected_index is not None and actual_named is None:
+                expected_columns = tuple(column.name for column in expected_index.columns)
+                if expected_index.unique or expected_columns != KNOWN_OPTIONAL_INDEX[2]:
+                    raise SystemExit("The known legacy jobs index no longer has its expected non-unique definition.")
+                jobs_table.indexes.remove(expected_index)
+                known_differences.append(
+                    "missing non-unique performance index jobs.ix_jobs_application_url_status"
+                )
         context = MigrationContext.configure(
             connection,
             # Legacy server defaults are defined by historical Alembic files and
@@ -230,7 +266,9 @@ def audit_revision_40_schema(
         "revision": LEGACY_REVISION,
         "server_version": server_version,
         "public_catalog_tables_absent": True,
-        "modeled_schema_matches": True,
+        "modeled_schema_matches": not known_differences,
+        "migration_compatible": True,
+        "known_schema_differences": known_differences,
         "check_constraints_match": True,
         "non_internal_public_triggers": 0,
         "schema_fingerprint": fingerprint,
@@ -245,9 +283,11 @@ def main() -> int:
     result = audit_revision_40_schema(engine, expected_schema="public")
     print(
         "Read-only Neon audit passed: PostgreSQL "
-        f"{result['server_version']}, revision 20261112_40, modeled tables/columns/indexes/"
-        "constraints match, public catalog tables are absent, and no public triggers exist."
+        f"{result['server_version']}, revision 20261112_40, all migration-relevant modeled "
+        "tables/columns/indexes/constraints match, public catalog tables are absent, and no public triggers exist."
     )
+    for difference in result["known_schema_differences"]:
+        print(f"Known historical schema difference (preserved): {difference}.")
     fingerprint = result["schema_fingerprint"]
     print(
         "Structural fingerprint (defaults included): "

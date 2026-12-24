@@ -7,19 +7,20 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import MetaData, create_engine, inspect, select, text
+from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
 from app import models  # noqa: F401 - register mapped tables
-from app.db.session import Base
 from app.models.entities import Application, Job, ResumeProfile
-from scripts.audit_public_catalog_migration import audit_revision_40_schema
+from scripts.audit_public_catalog_migration import (
+    audit_revision_40_schema,
+    expected_revision_40_metadata,
+)
 from scripts.dump_neon_schema_readonly import libpq_environment
 
 
 ROOT = Path(__file__).parents[1]
-CATALOG_TABLES = {"public_opportunities", "public_opportunity_tracking"}
 DISCOVERY_TABLES = {
     "opportunity_source_observations",
     "opportunity_discovery_state",
@@ -53,15 +54,13 @@ def isolated_postgres():
 
 
 def _make_revision_schema(engine, revision: str) -> None:
-    excluded = set(CATALOG_TABLES)
+    metadata = expected_revision_40_metadata()
     if revision == "20261101_32":
-        excluded.update(DISCOVERY_TABLES)
-    metadata = MetaData()
-    for table in Base.metadata.tables.values():
-        if table.name not in excluded:
-            table.to_metadata(metadata)
+        for table_name in DISCOVERY_TABLES:
+            metadata.remove(metadata.tables[table_name])
     metadata.create_all(engine)
     with engine.begin() as connection:
+        connection.exec_driver_sql("DROP INDEX ix_jobs_application_url_status")
         connection.exec_driver_sql(
             "CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL PRIMARY KEY)"
         )
@@ -125,7 +124,11 @@ def test_revision_40_path_reaches_42_without_changing_existing_rows(isolated_pos
 
     if initial_revision == "20261112_40":
         result = audit_revision_40_schema(engine)
-        assert result["modeled_schema_matches"] is True
+        assert result["modeled_schema_matches"] is False
+        assert result["migration_compatible"] is True
+        assert result["known_schema_differences"] == [
+            "missing non-unique performance index jobs.ix_jobs_application_url_status"
+        ]
         assert result["user_data_rows_read"] == 0
 
     config = Config(str(ROOT / "alembic.ini"))
