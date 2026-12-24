@@ -77,8 +77,29 @@ def schema_fingerprint(
             if name not in excluded_tables
         )
         objects = []
-        sequence_names = sorted(inspector.get_sequence_names(schema=schema_name))
-        objects.append({"sequences": sequence_names})
+        sequence_rows = connection.execute(
+            text(
+                "SELECT sequence.relname, owner_table.relname, definition.seqstart, "
+                "definition.seqincrement, definition.seqmin, definition.seqmax, "
+                "definition.seqcache, definition.seqcycle "
+                "FROM pg_class AS sequence "
+                "JOIN pg_namespace AS namespace ON namespace.oid = sequence.relnamespace "
+                "JOIN pg_sequence AS definition ON definition.seqrelid = sequence.oid "
+                "LEFT JOIN pg_depend AS dependency ON dependency.classid = 'pg_class'::regclass "
+                "AND dependency.objid = sequence.oid AND dependency.refclassid = 'pg_class'::regclass "
+                "AND dependency.refobjsubid > 0 AND dependency.deptype IN ('a', 'i') "
+                "LEFT JOIN pg_class AS owner_table ON owner_table.oid = dependency.refobjid "
+                "WHERE namespace.nspname = :schema AND sequence.relkind = 'S' "
+                "ORDER BY sequence.relname"
+            ),
+            {"schema": schema_name},
+        ).all()
+        sequence_objects = [
+            tuple(row)
+            for row in sequence_rows
+            if row[1] not in excluded_tables
+        ]
+        objects.append({"sequences": sequence_objects})
         view_names = sorted(inspector.get_view_names(schema=schema_name))
         objects.append(
             {
@@ -128,7 +149,7 @@ def schema_fingerprint(
             )
         triggers = connection.execute(
             text(
-                "SELECT trg.tgname, pg_get_triggerdef(trg.oid) "
+                "SELECT trg.tgname, relation.relname, pg_get_triggerdef(trg.oid) "
                 "FROM pg_trigger AS trg "
                 "JOIN pg_class AS relation ON relation.oid = trg.tgrelid "
                 "JOIN pg_namespace AS namespace ON namespace.oid = relation.relnamespace "
@@ -137,7 +158,13 @@ def schema_fingerprint(
             ),
             {"schema": schema_name},
         ).all()
-        objects.append({"non_internal_triggers": [tuple(row) for row in triggers]})
+        objects.append(
+            {
+                "non_internal_triggers": [
+                    tuple(row) for row in triggers if row[1] not in excluded_tables
+                ]
+            }
+        )
     encoded = json.dumps(objects, sort_keys=True, separators=(",", ":"), default=str).encode()
     return {
         "digest": hashlib.sha256(encoded).hexdigest(),
