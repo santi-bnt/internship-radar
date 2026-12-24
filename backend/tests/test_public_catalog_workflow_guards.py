@@ -1,4 +1,5 @@
 from pathlib import Path
+import re
 
 import pytest
 
@@ -19,6 +20,39 @@ def test_public_catalog_migration_is_manual_preflight_first_and_confirmed():
     assert "20261223_42" in workflow
     assert "20261104_33" in workflow
     assert "python -m alembic upgrade head" not in workflow
+
+
+def test_migration_workflow_quotes_revision_and_confirmation_yaml_scalars():
+    workflow = (ROOT / ".github/workflows/database-migrations.yml").read_text(encoding="utf-8-sig")
+    target_input = re.search(
+        r"(?ms)^      target_revision:\n(?P<body>.*?)(?=^      confirm_apply:)", workflow
+    )
+    assert target_input is not None
+    target_values = target_input.group("body")
+    assert re.search(r'^        default: "20261222_41"$', target_values, re.MULTILINE)
+    assert re.findall(r'^          - "(202[0-9_]+)"$', target_values, re.MULTILINE) == [
+        "20261104_33",
+        "20261222_41",
+        "20261223_42",
+    ]
+
+    confirmation_inputs = re.search(
+        r"(?ms)^      confirm_apply:\n(?P<body>.*?)(?=^permissions:)", workflow
+    )
+    assert confirmation_inputs is not None
+    confirmation_values = re.findall(
+        r'^        default: "(yes|no)"$|^          - "(yes|no)"$',
+        confirmation_inputs.group("body"),
+        re.MULTILINE,
+    )
+    assert [next(value for value in pair if value) for pair in confirmation_values] == [
+        "no",
+        "no",
+        "yes",
+        "no",
+        "no",
+        "yes",
+    ]
 
 
 def test_public_catalog_automation_schedule_is_gated_and_migration_is_manual():

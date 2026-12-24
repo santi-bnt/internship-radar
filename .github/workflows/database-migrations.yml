@@ -14,28 +14,28 @@ on:
       target_revision:
         description: Select only the reviewed additive revision
         required: true
-        default: 20261222_41
+        default: "20261222_41"
         type: choice
         options:
-          - 20261104_33
-          - 20261222_41
-          - 20261223_42
+          - "20261104_33"
+          - "20261222_41"
+          - "20261223_42"
       confirm_apply:
         description: Required confirmation for migration mode
         required: true
-        default: no
+        default: "no"
         type: choice
         options:
-          - no
-          - yes
+          - "no"
+          - "yes"
       backup_confirmed:
         description: Confirm a recoverable Neon backup exists before migration
         required: true
-        default: no
+        default: "no"
         type: choice
         options:
-          - no
-          - yes
+          - "no"
+          - "yes"
 
 permissions:
   contents: read
