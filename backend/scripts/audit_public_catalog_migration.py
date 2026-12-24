@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import hashlib
+import json
 
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
@@ -21,7 +23,7 @@ PUBLIC_CATALOG_TABLES = {"public_opportunities", "public_opportunity_tracking"}
 def expected_revision_40_metadata() -> MetaData:
     """Return current modeled schema excluding tables added by revisions 41 and 42."""
     expected = MetaData()
-    for table in Base.metadata.sorted_tables:
+    for table in Base.metadata.tables.values():
         if table.name not in PUBLIC_CATALOG_TABLES:
             table.to_metadata(expected)
     return expected
@@ -33,12 +35,106 @@ def _diff_label(diff: tuple) -> str:
     if isinstance(target, tuple):
         names = [str(value) for value in target if isinstance(value, str)]
         label = ".".join(names[-2:])
-    else:
+    elif target is not None:
         table = getattr(target, "table", None)
         table_name = getattr(table, "name", None)
         name = getattr(target, "name", None)
         label = ".".join(str(value) for value in (table_name, name) if value)
+    elif len(diff) >= 4 and all(isinstance(value, str) for value in diff[2:4]):
+        label = ".".join(diff[2:4])
+    else:
+        label = "schema object"
     return f"{kind}:{label or 'schema object'}"
+
+
+def schema_fingerprint(
+    bind: Engine, *, excluded_tables: set[str] | None = None
+) -> dict[str, object]:
+    """Hash live structural metadata only, including defaults and constraints."""
+    excluded_tables = excluded_tables or set()
+    with bind.connect() as connection:
+        connection.exec_driver_sql("SET TRANSACTION READ ONLY")
+        schema_name = connection.execute(text("SELECT current_schema()")).scalar_one()
+        server_version = connection.execute(
+            text("SELECT current_setting('server_version')")
+        ).scalar_one()
+        inspector = inspect(connection)
+        tables = sorted(
+            name
+            for name in inspector.get_table_names(schema=schema_name)
+            if name not in excluded_tables
+        )
+        objects = []
+        sequence_names = sorted(inspector.get_sequence_names(schema=schema_name))
+        objects.append({"sequences": sequence_names})
+        view_names = sorted(inspector.get_view_names(schema=schema_name))
+        objects.append(
+            {
+                "views": [
+                    {
+                        "name": name,
+                        "definition": inspector.get_view_definition(name, schema=schema_name),
+                    }
+                    for name in view_names
+                ]
+            }
+        )
+        column_count = index_count = constraint_count = server_default_count = 0
+        for table_name in tables:
+            columns = inspector.get_columns(table_name, schema=schema_name)
+            indexes = inspector.get_indexes(table_name, schema=schema_name)
+            primary_key = inspector.get_pk_constraint(table_name, schema=schema_name)
+            unique_constraints = inspector.get_unique_constraints(table_name, schema=schema_name)
+            foreign_keys = inspector.get_foreign_keys(table_name, schema=schema_name)
+            checks = inspector.get_check_constraints(table_name, schema=schema_name)
+            server_default_count += sum(column.get("default") is not None for column in columns)
+            column_count += len(columns)
+            index_count += len(indexes)
+            constraint_count += len(unique_constraints) + len(foreign_keys) + len(checks)
+            if primary_key.get("constrained_columns"):
+                constraint_count += 1
+            objects.append(
+                {
+                    "table": table_name,
+                    "columns": [
+                        {
+                            "name": column["name"],
+                            "type": str(column["type"]),
+                            "nullable": column["nullable"],
+                            "default": column.get("default"),
+                            "identity": str(column.get("identity")),
+                            "computed": str(column.get("computed")),
+                        }
+                        for column in columns
+                    ],
+                    "primary_key": primary_key,
+                    "unique_constraints": unique_constraints,
+                    "foreign_keys": foreign_keys,
+                    "check_constraints": checks,
+                    "indexes": indexes,
+                }
+            )
+        triggers = connection.execute(
+            text(
+                "SELECT trg.tgname, pg_get_triggerdef(trg.oid) "
+                "FROM pg_trigger AS trg "
+                "JOIN pg_class AS relation ON relation.oid = trg.tgrelid "
+                "JOIN pg_namespace AS namespace ON namespace.oid = relation.relnamespace "
+                "WHERE namespace.nspname = :schema AND NOT trg.tgisinternal "
+                "ORDER BY trg.tgname"
+            ),
+            {"schema": schema_name},
+        ).all()
+        objects.append({"non_internal_triggers": [tuple(row) for row in triggers]})
+    encoded = json.dumps(objects, sort_keys=True, separators=(",", ":"), default=str).encode()
+    return {
+        "digest": hashlib.sha256(encoded).hexdigest(),
+        "tables": len(tables),
+        "columns": column_count,
+        "indexes": index_count,
+        "constraints": constraint_count,
+        "server_defaults": server_default_count,
+    }
 
 
 def audit_revision_40_schema(
@@ -82,7 +178,10 @@ def audit_revision_40_schema(
         expected_metadata = expected_revision_40_metadata()
         context = MigrationContext.configure(
             connection,
-            opts={"compare_type": True, "compare_server_default": True},
+            # Legacy server defaults are defined by historical Alembic files and
+            # are not consistently represented by SQLAlchemy's client defaults.
+            # They are captured byte-for-byte in the schema fingerprint below.
+            opts={"compare_type": True, "compare_server_default": False},
         )
         differences = compare_metadata(context, expected_metadata)
         check_differences = []
@@ -111,6 +210,7 @@ def audit_revision_40_schema(
             ),
             {"schema": schema_name},
         ).scalars().all()
+        fingerprint = schema_fingerprint(bind)
 
     labels = [_diff_label(diff) for diff in differences]
     if labels or check_differences or triggers:
@@ -125,10 +225,12 @@ def audit_revision_40_schema(
         )
     return {
         "revision": LEGACY_REVISION,
+        "server_version": server_version,
         "public_catalog_tables_absent": True,
         "modeled_schema_matches": True,
         "check_constraints_match": True,
         "non_internal_public_triggers": 0,
+        "schema_fingerprint": fingerprint,
         "user_data_rows_read": 0,
     }
 
@@ -139,8 +241,16 @@ def main() -> int:
         raise SystemExit("DATABASE_URL must target Neon PostgreSQL; refusing audit of another database.")
     result = audit_revision_40_schema(engine, expected_schema="public")
     print(
-        "Read-only Neon audit passed: revision 20261112_40, modeled tables/columns/indexes/"
-        "constraints/defaults match, public catalog tables are absent, and no public triggers exist."
+        "Read-only Neon audit passed: PostgreSQL "
+        f"{result['server_version']}, revision 20261112_40, modeled tables/columns/indexes/"
+        "constraints match, public catalog tables are absent, and no public triggers exist."
+    )
+    fingerprint = result["schema_fingerprint"]
+    print(
+        "Structural fingerprint (defaults included): "
+        f"{fingerprint['digest']}; tables={fingerprint['tables']}, "
+        f"columns={fingerprint['columns']}, indexes={fingerprint['indexes']}, "
+        f"constraints={fingerprint['constraints']}, server_defaults={fingerprint['server_defaults']}."
     )
     print(
         "User data rows read: "

@@ -23,6 +23,8 @@ def test_public_catalog_migration_is_manual_preflight_first_and_confirmed():
     assert "20261104_33" in workflow
     assert "Read-only Neon revision and schema audit" in workflow
     assert "inputs.mode == 'audit'" in workflow
+    assert "scripts.dump_neon_schema_readonly" in workflow
+    assert "verify_public_catalog_migration_clone" in workflow
     assert "python -m alembic upgrade head" not in workflow
 
 

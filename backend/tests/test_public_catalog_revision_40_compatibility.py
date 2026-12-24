@@ -15,6 +15,7 @@ from app import models  # noqa: F401 - register mapped tables
 from app.db.session import Base
 from app.models.entities import Application, Job, ResumeProfile
 from scripts.audit_public_catalog_migration import audit_revision_40_schema
+from scripts.dump_neon_schema_readonly import libpq_environment
 
 
 ROOT = Path(__file__).parents[1]
@@ -56,7 +57,7 @@ def _make_revision_schema(engine, revision: str) -> None:
     if revision == "20261101_32":
         excluded.update(DISCOVERY_TABLES)
     metadata = MetaData()
-    for table in Base.metadata.sorted_tables:
+    for table in Base.metadata.tables.values():
         if table.name not in excluded:
             table.to_metadata(metadata)
     metadata.create_all(engine)
@@ -155,3 +156,14 @@ def test_revision_40_readonly_audit_rejects_sqlite():
     with pytest.raises(SystemExit, match="requires PostgreSQL/Neon"):
         audit_revision_40_schema(sqlite_engine)
     sqlite_engine.dispose()
+
+
+def test_schema_dump_converts_sqlalchemy_url_without_putting_it_in_process_args():
+    environment = libpq_environment(
+        "postgresql+psycopg://schema-reader:fixture-password@ep-fixture.us-east-2.aws.neon.tech/"
+        "internship_radar?sslmode=require"
+    )
+    assert environment["PGHOST"] == "ep-fixture.us-east-2.aws.neon.tech"
+    assert environment["PGUSER"] == "schema-reader"
+    assert environment["PGPASSWORD"] == "fixture-password"
+    assert environment["PGSSLMODE"] == "require"

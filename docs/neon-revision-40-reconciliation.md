@@ -27,13 +27,22 @@ implementation is copied into the official repository. Alembic keeps one head
 at 42. A database at 40 proceeds directly to 41 and 42; a database at 33
 traverses the no-op compatibility IDs before the two additive catalog changes.
 
-The audit command and the workflow's `audit` mode are strictly read-only. They
-require Neon PostgreSQL, begin a read-only transaction, verify exactly one
-revision-40 row, reject either catalog table if it already exists, compare
-modeled tables/columns/types/nullability/defaults/indexes/foreign keys/unique
-constraints/check constraints, and reject unexpected non-internal triggers.
-They do not select profile or opportunity rows and do not print a connection
-string.
+The workflow's `audit` mode is strictly read-only against Neon. It verifies
+exactly one revision-40 row, rejects either catalog table if it already exists,
+compares modeled tables/columns/types/nullability/indexes/foreign keys/unique
+constraints/check constraints, captures a schema fingerprint including legacy
+server defaults, and rejects unexpected non-internal triggers. It then uses
+`pg_dump --schema-only` to load an ephemeral PostgreSQL copy, marks only that
+copy at the observed revision 40, and runs the proposed migrations there. It
+checks that every pre-existing structural fingerprint, including defaults,
+remains identical and validates the two new tables. The dump contains no user
+rows, and neither profile nor opportunity rows are selected from Neon.
+
+SQLAlchemy client-side defaults and historical database server defaults are
+not interchangeable. The model comparison therefore does not call a legacy
+server default a mismatch merely because the current ORM model expresses a
+Python-side default. The schema fingerprint and isolated before/after migration
+comparison cover those actual server defaults directly.
 
 ## Production sequence after review
 
