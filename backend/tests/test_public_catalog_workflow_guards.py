@@ -1,5 +1,6 @@
-from pathlib import Path
+import json
 import re
+from pathlib import Path
 
 import pytest
 from alembic.config import Config
@@ -72,11 +73,75 @@ def test_public_catalog_automation_schedule_is_gated_and_migration_is_manual():
     assert 'cron: "47 9 * * *"' in workflow
     assert "vars.PUBLIC_AUTOMATION_VALIDATED == 'catalog-42-live-verified'" in workflow
     assert "vars.ENABLE_PUBLIC_AUTOMATION == 'true'" in workflow
-    assert "default: no" in workflow
+    assert 'default: "no"' in workflow
     assert "inputs.confirm_write == 'yes'" in workflow
     assert "catalog_sync" in workflow
     migration = (ROOT / ".github/workflows/database-migrations.yml").read_text(encoding="utf-8-sig")
     assert "  schedule:" not in migration
+
+
+def test_yes_no_workflow_dispatch_values_are_quoted_in_every_active_workflow():
+    workflow_files = sorted((ROOT / ".github/workflows").glob("*.yml"))
+    assert workflow_files
+    unquoted = []
+    for workflow_path in workflow_files:
+        for line_number, line in enumerate(
+            workflow_path.read_text(encoding="utf-8-sig").splitlines(), start=1
+        ):
+            if re.match(r"^\s*(?:default:\s*|[-]\s+)(?:yes|no)\s*(?:#.*)?$", line):
+                unquoted.append(f"{workflow_path.name}:{line_number}")
+    assert not unquoted, f"Unquoted yes/no workflow scalar(s): {', '.join(unquoted)}"
+
+    workflow = (ROOT / ".github/workflows/scheduled-searches.yml").read_text(
+        encoding="utf-8-sig"
+    )
+    confirmation_input = re.search(
+        r"(?ms)^      confirm_write:\n(?P<body>.*?)(?=^\s{0,2}permissions:)",
+        workflow,
+    )
+    assert confirmation_input is not None
+    values = re.findall(
+        r'^\s+(?:default:\s+"(yes|no)"|[-]\s+"(yes|no)")\s*$',
+        confirmation_input.group("body"),
+        re.MULTILINE,
+    )
+    assert [next(value for value in pair if value) for pair in values] == ["no", "no", "yes"]
+
+
+def test_catalog_sync_manual_dispatch_does_not_enable_scheduled_or_legacy_jobs():
+    workflow = (ROOT / ".github/workflows/scheduled-searches.yml").read_text(
+        encoding="utf-8-sig"
+    )
+    automate = re.search(r"(?ms)^  automate:\n(?P<body>.*?)(?=^  legacy_manual:)", workflow)
+    legacy = re.search(r"(?ms)^  legacy_manual:\n(?P<body>.*)", workflow)
+    assert automate is not None and legacy is not None
+    automate_allowlist = re.search(
+        r"contains\(fromJSON\('([^']+)'\), inputs\.task\)", automate.group("body")
+    )
+    legacy_allowlist = re.search(
+        r"contains\(fromJSON\('([^']+)'\), inputs\.task\)", legacy.group("body")
+    )
+    assert automate_allowlist is not None and legacy_allowlist is not None
+    assert "catalog_sync" in json.loads(automate_allowlist.group(1))
+    assert "catalog_sync" not in json.loads(legacy_allowlist.group(1))
+    assert "github.event_name == 'schedule'" in automate.group("body")
+    assert "vars.PUBLIC_AUTOMATION_VALIDATED == 'catalog-42-live-verified'" in automate.group("body")
+    assert "vars.ENABLE_PUBLIC_AUTOMATION == 'true'" in automate.group("body")
+    schedule_mapping = automate.group("body").split(
+        'case "${{ github.event.schedule }}"', maxsplit=1
+    )[1].split("esac", maxsplit=1)[0]
+    scheduled_tasks = re.findall(r'task="([^"]+)"', schedule_mapping)
+    assert scheduled_tasks == ["high_priority", "general", "verification"]
+    assert "catalog_sync" not in scheduled_tasks
+    assert (
+        "steps.selected.outputs.task == 'catalog_sync' || "
+        "steps.selected.outputs.task == 'general'"
+    ) in automate.group("body")
+    assert "steps.selected.outputs.task == 'high_priority'" in automate.group("body")
+    assert "steps.selected.outputs.task == 'general'" in automate.group("body")
+    assert "steps.selected.outputs.task == 'verification'" in automate.group("body")
+    assert "if: steps.selected.outputs.task != 'catalog_sync'" in automate.group("body")
+    assert "if: inputs.task == 'catalog_sync'" not in legacy.group("body")
 
 
 def test_public_catalog_migration_keeps_the_neon_40_lineage():
