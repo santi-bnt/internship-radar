@@ -27,6 +27,7 @@ def test_public_catalog_migration_is_manual_preflight_first_and_confirmed():
     assert "verify_public_catalog_migration_clone" in workflow
     assert "TEST_PSQL_URL: postgresql://" in workflow
     assert 'psql "$TEST_PSQL_URL"' in workflow
+    assert "image: postgres:18" in workflow
     assert "python -m alembic upgrade head" not in workflow
 
 
