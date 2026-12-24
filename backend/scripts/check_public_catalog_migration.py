@@ -6,22 +6,23 @@ from sqlalchemy import inspect, text
 from app.db.session import engine
 
 TARGET_PREDECESSORS = {
-    "20261104_33": "20261101_32",
-    "20261222_41": "20261104_33",
-    "20261223_42": "20261222_41",
+    "20261104_33": {"20261101_32"},
+    "20261222_41": {"20261104_33", "20261112_40"},
+    "20261223_42": {"20261222_41"},
 }
 
 
 def require_expected_revision(revisions: list[str], target: str) -> None:
     expected = TARGET_PREDECESSORS[target]
-    if revisions != [expected]:
+    if len(revisions) != 1 or revisions[0] not in expected:
         if revisions == ["20261101_32"] and target != "20261104_33":
             raise SystemExit(
                 "Detected Neon revision 20261101_32. Revision 20261104_33 must run first; "
                 "it creates and backfills discovery evidence from existing jobs."
             )
         detected = ", ".join(revisions) if revisions else "no Alembic revision"
-        raise SystemExit(f"Detected Neon revision {detected}; expected exactly {expected} for target {target}. Refusing migration")
+        accepted = " or ".join(sorted(expected))
+        raise SystemExit(f"Detected Neon revision {detected}; expected exactly {accepted} for target {target}. Refusing migration")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -70,7 +71,7 @@ def main(argv: list[str] | None = None) -> int:
         can_create = connection.execute(text("SELECT has_schema_privilege(current_user, 'public', 'CREATE')")).scalar_one()
     if not can_create:
         raise SystemExit("Neon role lacks CREATE on public schema")
-    print(f"Preconditions pass: exact predecessor for {args.target}, target-specific schema state, required DDL permission present.")
+    print(f"Preconditions pass: compatible predecessor for {args.target}, target-specific schema state, required DDL permission present.")
     return 0
 
 
