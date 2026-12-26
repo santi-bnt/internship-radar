@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -34,6 +35,7 @@ TEST_TOKEN_TTL_SECONDS = 90
 NORMAL_TIMEOUT = httpx.Timeout(connect=3.0, read=15.0, write=15.0, pool=3.0)
 SCORING_TIMEOUT = httpx.Timeout(connect=3.0, read=45.0, write=15.0, pool=3.0)
 DOCUMENT_TIMEOUT = httpx.Timeout(connect=3.0, read=90.0, write=30.0, pool=3.0)
+_REPORT_WRITE_LOCK = threading.Lock()
 
 
 def run(command: list[str], *, check: bool = True, capture: bool = True) -> str:
@@ -295,12 +297,13 @@ def capture_container_diagnostics(report: dict, phase: str) -> None:
         if event_type in {"scoring_stages", "memory_operation"}:
             stage_allowed = {
                 "request_id", "operation", "records", "cached_scores", "recommendations", "candidates",
-                "scored_or_cached", "scoring_ms", "total_ms", "duration_ms", "failed", "error_type",
+                "scored_or_cached", "persisted_evaluations", "queued", "scoring_ms", "request_scoring_ms",
+                "total_ms", "duration_ms", "failed", "error_type",
             }
             for stage in (
                 "normalization", "eligibility", "skills", "freshness", "decision_and_result",
                 "evaluation", "job_materialization", "response_materialization", "deduplication",
-                "score_cache_hit", "score_cache_miss", "score_cache_wait",
+                "score_cache_hit", "score_cache_miss", "score_cache_wait", "evaluation_queue",
             ):
                 stage_allowed.update({f"{stage}_calls", f"{stage}_ms"})
             clean_stage = {"event": event_type, **{key: value for key, value in fields.items() if key in stage_allowed}}
@@ -400,17 +403,18 @@ def selected_sizes(mode: str, configured: str) -> list[int]:
 
 
 def persist_report(report: dict) -> None:
-    destination_value = report.get("report_path")
-    if not destination_value:
-        return
-    destination = Path(destination_value)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    payload = {key: value for key, value in report.items() if key != "report_path"}
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=destination.parent,
-                                     prefix=f".{destination.name}.", suffix=".tmp", delete=False) as handle:
-        temporary = Path(handle.name)
-        handle.write(json.dumps(payload, indent=2))
-    temporary.replace(destination)
+    with _REPORT_WRITE_LOCK:
+        destination_value = report.get("report_path")
+        if not destination_value:
+            return
+        destination = Path(destination_value)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        payload = {key: value for key, value in report.items() if key != "report_path"}
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=destination.parent,
+                                         prefix=f".{destination.name}.", suffix=".tmp", delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write(json.dumps(payload, indent=2))
+        temporary.replace(destination)
 
 
 def request(
@@ -506,6 +510,19 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
         second, second_elapsed = request(client, "/api/opportunities/page?q=Robotics%20Embedded%20Internship&page_size=1", identity_headers(EMAIL_B, OWNER_B), report=report)
         if first.status_code != 200 or second.status_code != 200:
             raise RuntimeError("Profile-specific scoring request failed.")
+        batch_limit = max(1, (2 * size + 99) // 100 + 1)
+        worker_output = run([
+            "docker", "exec", BACKEND_NAME, "python", "/app/scripts/process_public_opportunity_evaluations.py",
+            "--batch-size", "100", "--max-batches", str(batch_limit), "--no-enqueue",
+        ])
+        worker_result = json.loads(worker_output)
+        if worker_result.get("completed") != size * 2 or worker_result.get("failed"):
+            raise RuntimeError(f"Persistent evaluation batch did not finish the isolated fixture: {worker_result}")
+        results["persistent_evaluation_batch"] = worker_result
+        first, first_elapsed = request(client, "/api/opportunities/page?q=Robotics%20Embedded%20Internship&page_size=1", identity_headers(EMAIL_A, OWNER_A), report=report)
+        second, second_elapsed = request(client, "/api/opportunities/page?q=Robotics%20Embedded%20Internship&page_size=1", identity_headers(EMAIL_B, OWNER_B), report=report)
+        if first.status_code != 200 or second.status_code != 200:
+            raise RuntimeError("Persisted profile-specific scoring request failed.")
         first_items = {item["id"]: item for item in first.json().get("items", [])}
         second_items = {item["id"]: item for item in second.json().get("items", [])}
         same_opportunities = first_items.keys() & second_items.keys()

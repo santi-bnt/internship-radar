@@ -427,10 +427,16 @@ def test_full_benchmark_flow_handles_all_simulated_http_responses(monkeypatch, c
     monkeypatch.setattr(soak, "record_last_measurement", lambda *_args: None)
     monkeypatch.setattr(soak, "memory_mib", lambda: 120.0)
     monkeypatch.setattr(soak, "container_peak_mib", lambda: 130.0)
-    monkeypatch.setattr(soak, "run", lambda command, **_kwargs: json.dumps([{
-        "State": {"Status": "running", "ExitCode": 0, "OOMKilled": False},
-        "RestartCount": 0,
-    }]) if command[:2] == ["docker", "inspect"] else "")
+    def fake_run(command, **_kwargs):
+        if command[:2] == ["docker", "inspect"]:
+            return json.dumps([{
+                "State": {"Status": "running", "ExitCode": 0, "OOMKilled": False},
+                "RestartCount": 0,
+            }])
+        if command[:4] == ["docker", "exec", soak.BACKEND_NAME, "python"]:
+            return json.dumps({"claimed": 2824, "completed": 2824, "retried": 0, "failed": 0})
+        return ""
+    monkeypatch.setattr(soak, "run", fake_run)
 
     with TemporaryDirectory(prefix="ir-memory-full-flow-") as directory:
         report_path = Path(directory) / "memory-soak-results.json"
@@ -443,6 +449,7 @@ def test_full_benchmark_flow_handles_all_simulated_http_responses(monkeypatch, c
         report = json.loads(report_path.read_text(encoding="utf-8"))
 
     assert report["status"] == "passed"
+    assert report["scale"][0]["persistent_evaluation_batch"]["completed"] == 2824
     profile_scores = report["scale"][0]["profile_scores"]
     assert profile_scores["same_opportunity_id"] == -1
     assert profile_scores["owner_a"] == 67 and profile_scores["owner_b"] == 59
