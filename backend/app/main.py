@@ -3907,6 +3907,9 @@ def get_stats(
     )
     from app.services.shared_opportunities import summary_for_owner
 
+    opportunity_catalog = summary_for_owner(db, user_id)
+    db.commit()
+
     return StatsRead(
         total_jobs=db.scalar(select(func.count(Job.id)).where(visible_jobs)) or 0,
         new_jobs=db.scalar(
@@ -3950,7 +3953,7 @@ def get_stats(
         latest_search_status=latest_run.status if latest_run else None,
         latest_search_progress=latest_run.progress_status if latest_run else None,
         latest_search_errors=latest_run.safe_error_summary if latest_run else "",
-        opportunity_catalog=summary_for_owner(db, user_id),
+        opportunity_catalog=opportunity_catalog,
     )
 
 

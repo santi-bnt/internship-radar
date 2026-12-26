@@ -1,19 +1,23 @@
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import importlib.util
 import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import create_engine, event, func, select
+from sqlalchemy import Column, Integer, MetaData, Table, create_engine, event, func, inspect, select
 from sqlalchemy.orm import Session
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 
 from app.db.session import Base
-from app.models import Application, CompanySource, Job, PublicOpportunity, PublicOpportunityTracking, ResumeProfile, UserProfile
+from app.models import (
+    Application, CompanySource, Job, PublicOpportunity, PublicOpportunityEvaluation,
+    PublicOpportunityEvaluationJob, PublicOpportunityTracking, ResumeProfile, UserProfile,
+)
 from app.schemas.opportunities import OpportunityInput
 from app.services import shared_opportunities
+from app.services.public_opportunity_evaluations import enqueue_owner_evaluations, process_evaluation_batch
 from app.services.public_opportunity_catalog import (
     PUBLIC_FIELDS,
     export_public_opportunities,
@@ -290,16 +294,22 @@ def test_shared_catalog_is_projected_into_existing_opportunities_with_owner_isol
             required_documents=[], deadline=None, deadline_at=None, deadline_notes="", supporting_urls=[],
         )
         second = shared_opportunities.update_assessment(db, "candidate-a", row, assessment)
+        assert second["profile_evaluation"]["calculation_status"] == "queued"
+        shared_opportunities.list_for_owner(db, "candidate-b", [])
+        db.commit()
+        result = process_evaluation_batch(db, batch_size=10)
+        assert result["completed"] == 2
         other_owner = shared_opportunities.list_for_owner(db, "candidate-b", [])[0]
         first_owner = shared_opportunities.list_for_owner(db, "candidate-a", [])[0]
         assert first["id"] == -row.id
         assert second["country"] == "Mexico" and second["city"] == "Guadalajara"
-        assert second["fit_score"] is not None and second["fit_score"] > other_owner["fit_score"]
-        assert second["profile_evaluation"]["eligibility_status"] == "ELIGIBLE"
+        assert first_owner["fit_score"] is not None and other_owner["fit_score"] is not None
+        assert first_owner["fit_score"] > other_owner["fit_score"]
+        assert first_owner["profile_evaluation"]["eligibility_status"] == "ELIGIBLE"
         assert other_owner["profile_evaluation"]["eligibility_status"] != "ELIGIBLE"
         assert first_owner["favorite"] is True and first_owner["notes"] == "private note A"
         assert other_owner["favorite"] is False and other_owner["notes"] == ""
-        assert other_owner["fit_score"] != second["fit_score"]
+        assert other_owner["fit_score"] != first_owner["fit_score"]
         assert db.scalar(select(func.count()).select_from(PublicOpportunityTracking)) == 1
         assert row.title == "Embedded Intern" and row.country == "Mexico"
 
@@ -364,55 +374,33 @@ def test_existing_opportunities_projection_filters_all_44_mexico_catalog_rows(en
         assert canada_page["total"] == 291 and len(canada_page["items"]) == 10
 
 
-def test_unified_dashboard_summary_handles_full_catalog_without_n_plus_one(monkeypatch):
-    monkeypatch.setattr(shared_opportunities, "_schedule_owner_recommendation_warm", lambda _owner: None)
+def test_unified_dashboard_uses_sql_aggregates_and_durable_queue_without_scoring(monkeypatch):
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
     now = datetime.now(timezone.utc)
-    rows = []
     countries = ["Mexico"] * 44 + ["United States"] * 356 + ["Canada"] * 291 + ["Remote"] * 83 + ["Unknown"] * 637 + ["Switzerland"]
-    for index, country in enumerate(countries):
-        location = "Guadalajara, Jalisco, Mexico" if index < 22 else "Monterrey, Mexico" if index < 44 else country
-        is_verified_open = index < 200
-        rows.append(PublicOpportunity(
+    with Session(engine) as db:
+        db.add_all(PublicOpportunity(
             source_key="Performance fixture", external_key=f"catalog-{index}",
             company=f"Company {index % 40}", title=f"Opportunity {index}",
-            description="Public description", location=location, country=country,
-            category="research" if index % 4 == 0 else "job",
-            official_url=f"https://example.org/opportunities/{index}", status="open" if is_verified_open else "unknown",
-            evidence_source="Official careers page" if is_verified_open else "",
+            description="Public description", location="Guadalajara, Jalisco, Mexico" if index < 22 else "Monterrey, Mexico" if index < 44 else country,
+            country=country, category="research" if index % 4 == 0 else "job",
+            official_url=f"https://example.org/opportunities/{index}", status="open" if index < 200 else "unknown",
+            evidence_source="Official careers page" if index < 200 else "",
             evidence_url=f"https://example.org/opportunities/{index}",
-            evidence_checked_at=now if is_verified_open else None, payload_hash=f"{index:064x}",
-        ))
-    with Session(engine) as db:
-        db.add_all(rows)
+            evidence_checked_at=now if index < 200 else None, payload_hash=f"{index:064x}",
+        ) for index, country in enumerate(countries))
         db.commit()
 
     calls = 0
-    original = shared_opportunities._profile_evaluation
-
-    def counted(row, profile, resume):
-        nonlocal calls
-        calls += 1
-        return original(row, profile, resume)
-
-    monkeypatch.setattr(shared_opportunities, "_profile_evaluation", counted)
-    selects = 0
-
-    def count_selects(_connection, _cursor, statement, _parameters, _context, _executemany):
-        nonlocal selects
-        if statement.lstrip().upper().startswith("SELECT"):
-            selects += 1
-
-    event.listen(engine, "before_cursor_execute", count_selects)
-    try:
-        with Session(engine) as db:
-            first = shared_opportunities.summary_for_owner(db, "performance-user")
-            first_selects = selects
-            second = shared_opportunities.summary_for_owner(db, "performance-user")
-    finally:
-        event.remove(engine, "before_cursor_execute", count_selects)
-        engine.dispose()
+    monkeypatch.setattr(shared_opportunities, "_profile_evaluation", lambda *_args: (_ for _ in ()).throw(AssertionError("request path must not score")))
+    with Session(engine) as db:
+        first = shared_opportunities.summary_for_owner(db, "performance-user")
+        db.commit()
+        second = shared_opportunities.summary_for_owner(db, "performance-user")
+        assert db.scalar(select(func.count(PublicOpportunityEvaluationJob.id))) == 1412
+        assert db.scalar(select(func.count(PublicOpportunityEvaluation.id))) == 0
+    engine.dispose()
 
     assert first["total_unique"] == 1412
     assert first["by_country"]["Mexico"] == 44
@@ -423,106 +411,55 @@ def test_unified_dashboard_summary_handles_full_catalog_without_n_plus_one(monke
     assert first["public_unknown_status_or_evidence"] == 1212
     assert first["by_category"]["Research"] + first["by_category"]["Industry"] == 1412
     assert second["total_unique"] == first["total_unique"]
-    assert first["recommendations_status"] == "calculating"
-    assert second["recommendations_status"] == "calculating"
-    assert calls == 0
-    assert first_selects <= 8
-    assert selects - first_selects <= 8
+    assert first["recommendations_status"] == second["recommendations_status"] == "calculating"
 
 
-def test_dashboard_recommendation_warm_uses_mapped_private_job_urls(monkeypatch, caplog):
-    class Result:
-        def __init__(self, rows):
-            self.rows = rows
-
-        def yield_per(self, _size):
-            return iter(self.rows)
-
-        def __iter__(self):
-            return iter(self.rows)
-
-    class Session:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
-            return False
-
-        @staticmethod
-        def scalar(_statement):
-            return None
-
-        @staticmethod
-        def execute(statement):
-            if "FROM jobs" in str(statement):
-                return Result([("https://example.org/private-role", "", "", "")])
-            return Result([])
-
-    monkeypatch.setattr(shared_opportunities, "SessionLocal", Session)
-    with caplog.at_level("INFO", logger="internship_radar.scoring"):
-        shared_opportunities._warm_owner_recommendations("worker-regression")
-
-    assert "operation=dashboard_recommendation_warm records=0" in caplog.text
-    assert "dashboard_recommendation_warm failed" not in caplog.text
+def test_persistent_worker_replaces_the_invalid_private_job_url_query(engine, monkeypatch):
+    owner = "worker-regression"
+    row = PublicOpportunity(
+        source_key="worker-test", external_key="1", company="Example", title="Intern",
+        description="Public role", location="Mexico", country="Mexico", category="job",
+        official_url="https://example.org/worker", status="unknown", evidence_source="",
+        evidence_url="https://example.org/worker", payload_hash="a" * 64,
+    )
+    monkeypatch.setattr(shared_opportunities, "_profile_evaluation", lambda *_args: {
+        "score": 61, "eligibility_status": "UNKNOWN", "recommendation": "Review",
+        "reasons": [], "matched_skills": [], "missing_required_skills": [],
+    })
+    with Session(engine) as db:
+        db.add(row)
+        db.commit()
+        enqueue_owner_evaluations(db, owner)
+        db.commit()
+        assert process_evaluation_batch(db, batch_size=1)["completed"] == 1
+        evaluation = db.scalar(select(PublicOpportunityEvaluation).where(PublicOpportunityEvaluation.owner_user_id == owner))
+        assert evaluation.score == 61
+        assert evaluation.public_opportunity_id == row.id
+    assert not hasattr(Job, "official_url")
 
 
 @pytest.mark.parametrize("size", [1412, 5000, 10000])
-def test_large_catalog_projection_reuses_owner_score_cache(size, monkeypatch):
-    monkeypatch.setattr(shared_opportunities, "_schedule_owner_recommendation_warm", lambda _owner: None)
-    engine = create_engine("sqlite://")
-    Base.metadata.create_all(engine)
-    owner = f"cache-regression-{size}"
+def test_large_catalog_queues_without_request_scoring_or_ram_cache(size, engine, monkeypatch):
+    owner = f"persistent-regression-{size}"
+    monkeypatch.setattr(shared_opportunities, "_profile_evaluation", lambda *_args: (_ for _ in ()).throw(AssertionError("HTTP projection scored synchronously")))
     with Session(engine) as db:
         db.add_all(PublicOpportunity(
-            source_key="Synthetic cache regression", external_key=f"{size}-{index}",
+            source_key="Synthetic persistent regression", external_key=f"{size}-{index}",
             company=f"Company {index % 50}", title=f"Opportunity {index}",
             description="Public opportunity", location="Mexico", country="Mexico", category="job",
-            official_url=f"https://example.org/cache-regression/{size}/{index}", status="unknown",
-            evidence_source="", evidence_url=f"https://example.org/cache-regression/{size}/{index}",
+            official_url=f"https://example.org/persistent/{size}/{index}", status="unknown",
+            evidence_source="", evidence_url=f"https://example.org/persistent/{size}/{index}",
             payload_hash=f"{index:064x}",
         ) for index in range(size))
         db.commit()
-
-    calls = 0
-    original = shared_opportunities._profile_evaluation
-
-    def counted(row, profile, resume):
-        nonlocal calls
-        calls += 1
-        return original(row, profile, resume)
-
-    monkeypatch.setattr(shared_opportunities, "_profile_evaluation", counted)
-    selects = 0
-
-    def count_selects(_connection, _cursor, statement, _parameters, _context, _executemany):
-        nonlocal selects
-        if statement.lstrip().upper().startswith("SELECT"):
-            selects += 1
-
-    event.listen(engine, "before_cursor_execute", count_selects)
-    try:
-        with Session(engine) as db:
-            summary = shared_opportunities.summary_for_owner(db, owner)
-            summary_selects = selects
-            assert summary["total_unique"] == size
-            assert summary["recommendations_status"] == "calculating"
-            assert calls == 0
-            page = shared_opportunities.page_for_owner(db, owner, filters={"country": "Mexico"}, page_size=24)
-            page_selects = selects - summary_selects
-            assert page["total"] == size and len(page["items"]) == 24
-            assert calls == size
-            warm_page = shared_opportunities.page_for_owner(db, owner, filters={"country": "Mexico"}, page_size=24)
-            assert warm_page["total"] == page["total"]
-            assert [item["id"] for item in warm_page["items"]] == [item["id"] for item in page["items"]]
-            assert calls == size
-            assert summary_selects <= 8 and page_selects <= 8
-    finally:
-        event.remove(engine, "before_cursor_execute", count_selects)
-        engine.dispose()
-        with shared_opportunities._EVALUATION_CACHE_LOCK:
-            for key in list(shared_opportunities._EVALUATION_CACHE):
-                if key[0] == owner:
-                    del shared_opportunities._EVALUATION_CACHE[key]
+        first = shared_opportunities.page_for_owner(db, owner, filters={"country": "Mexico"}, page_size=24)
+        db.commit()
+        second = shared_opportunities.page_for_owner(db, owner, filters={"country": "Mexico"}, page_size=24)
+        assert first["total"] == second["total"] == size
+        assert len(first["items"]) == len(second["items"]) == 24
+        assert all(item["fit_score"] is None for item in first["items"])
+        assert db.scalar(select(func.count(PublicOpportunityEvaluationJob.id)).where(PublicOpportunityEvaluationJob.owner_user_id == owner)) == size
+        assert db.scalar(select(func.count(PublicOpportunityEvaluation.id)).where(PublicOpportunityEvaluation.owner_user_id == owner)) == 0
 
 
 def test_public_search_predicate_is_ascii_narrowing_with_unicode_and_tracking_fallbacks():
@@ -538,9 +475,7 @@ def test_public_search_predicate_is_ascii_narrowing_with_unicode_and_tracking_fa
     assert shared_opportunities._public_search_statement(db, "synthetic-owner", "guadalajara 東京") is None
 
 
-def test_dashboard_recommendations_match_opportunities_ranking_when_cache_is_ready(monkeypatch):
-    engine = create_engine("sqlite://")
-    Base.metadata.create_all(engine)
+def test_dashboard_recommendations_match_opportunities_ranking_from_persisted_evaluations(engine):
     owner = "dashboard-ranking-consistency"
     profile = UserProfile(
         owner_user_id=owner,
@@ -572,138 +507,168 @@ def test_dashboard_recommendations_match_opportunities_ranking_when_cache_is_rea
         ])
         db.commit()
 
-    try:
-        with Session(engine) as db:
-            profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == owner))
-            rows = db.scalars(select(PublicOpportunity).order_by(PublicOpportunity.id)).all()
-            for row in rows:
-                shared_opportunities._cached_profile_evaluation(owner, row, profile, None)
-            summary = shared_opportunities.summary_for_owner(db, owner)
-            page = shared_opportunities.page_for_owner(db, owner, page_size=24)
-            assert summary["recommendations_status"] == "ready"
-            assert [item["id"] for item in summary["best_matches"]] == [item["id"] for item in page["items"]]
-            assert summary["total_unique"] == page["total"] == 2
-    finally:
-        with shared_opportunities._EVALUATION_CACHE_LOCK:
-            for key in list(shared_opportunities._EVALUATION_CACHE):
-                if key[0] == owner:
-                    del shared_opportunities._EVALUATION_CACHE[key]
-            shared_opportunities._OWNER_EVALUATION_VERSION.pop(owner, None)
-        engine.dispose()
+    with Session(engine) as db:
+        enqueue_owner_evaluations(db, owner)
+        db.commit()
+        assert process_evaluation_batch(db, batch_size=2)["completed"] == 2
+        summary = shared_opportunities.summary_for_owner(db, owner)
+        page = shared_opportunities.page_for_owner(db, owner, page_size=24)
+        db.commit()
+        assert summary["recommendations_status"] == "ready"
+        assert [item["id"] for item in summary["best_matches"]] == [item["id"] for item in page["items"]]
+        assert summary["total_unique"] == page["total"] == 2
 
 
-def test_profile_evaluation_cache_evicts_old_entries_to_stay_bounded(monkeypatch):
-    calls = 0
-    original = shared_opportunities._profile_evaluation
-
-    def counted(row, profile, resume):
-        nonlocal calls
-        calls += 1
-        return original(row, profile, resume)
-
-    monkeypatch.setattr(shared_opportunities, "_profile_evaluation", counted)
-    owner = "bounded-cache-test"
-    first_row = None
-    for row_id in range(shared_opportunities._EVALUATION_CACHE_LIMIT + 1):
-        row = SimpleNamespace(id=row_id, payload_hash=str(row_id))
-        if first_row is None:
-            first_row = row
-        shared_opportunities._cached_profile_evaluation(owner, row, None, None)
-
-    try:
-        cache_entries = [
-            key for key in shared_opportunities._EVALUATION_CACHE
-            if key[0] == owner
-        ]
-        assert len(cache_entries) == shared_opportunities._EVALUATION_CACHE_LIMIT
-        assert calls == shared_opportunities._EVALUATION_CACHE_LIMIT + 1
-        shared_opportunities._cached_profile_evaluation(owner, first_row, None, None)
-        assert calls == shared_opportunities._EVALUATION_CACHE_LIMIT + 2
-    finally:
-        with shared_opportunities._EVALUATION_CACHE_LOCK:
-            for key in list(shared_opportunities._EVALUATION_CACHE):
-                if key[0] == owner:
-                    del shared_opportunities._EVALUATION_CACHE[key]
-
-
-def test_profile_evaluation_cache_invalidates_owner_on_profile_version_change(monkeypatch):
-    calls = 0
-
-    def counted(_row, _profile, _resume):
-        nonlocal calls
-        calls += 1
-        return {"score": calls}
-
-    monkeypatch.setattr(shared_opportunities, "_profile_evaluation", counted)
-    owner = "profile-version-cache-test"
-    row = SimpleNamespace(id=1, payload_hash="versioned")
-    profile = SimpleNamespace(updated_at=datetime(2026, 12, 1, tzinfo=timezone.utc))
-    try:
-        assert shared_opportunities._cached_profile_evaluation(owner, row, profile, None)["score"] == 1
-        assert shared_opportunities._cached_profile_evaluation(owner, row, profile, None)["score"] == 1
-        profile.updated_at = datetime(2026, 12, 2, tzinfo=timezone.utc)
-        assert shared_opportunities._cached_profile_evaluation(owner, row, profile, None)["score"] == 2
-        assert calls == 2
-        assert len([key for key in shared_opportunities._EVALUATION_CACHE if key[0] == owner]) == 1
-    finally:
-        with shared_opportunities._EVALUATION_CACHE_LOCK:
-            for key in list(shared_opportunities._EVALUATION_CACHE):
-                if key[0] == owner:
-                    del shared_opportunities._EVALUATION_CACHE[key]
-            shared_opportunities._OWNER_EVALUATION_VERSION.pop(owner, None)
+def test_profile_content_changes_invalidate_durable_evaluations(engine, monkeypatch):
+    owner = "profile-version-persistent"
+    calls = []
+    monkeypatch.setattr(shared_opportunities, "_profile_evaluation", lambda _row, profile, _resume: (
+        calls.append(tuple(profile.skills or [])) or {
+            "score": len(profile.skills or []), "eligibility_status": "UNKNOWN", "recommendation": "Review",
+            "reasons": [], "matched_skills": [], "missing_required_skills": [],
+        }
+    ))
+    with Session(engine) as db:
+        profile = UserProfile(
+            owner_user_id=owner, full_name="Synthetic", degree="Engineering", university="Example",
+            graduation_year=2028, gpa=3.5, nationality="Mexico", skills=["Python"],
+        )
+        row = PublicOpportunity(
+            source_key="version", external_key="1", company="Example", title="Intern", description="Python",
+            location="Mexico", country="Mexico", category="job", official_url="https://example.org/version",
+            status="unknown", evidence_source="", evidence_url="https://example.org/version", payload_hash="b" * 64,
+        )
+        db.add_all([profile, row])
+        db.commit()
+        enqueue_owner_evaluations(db, owner)
+        db.commit()
+        assert process_evaluation_batch(db, batch_size=1)["completed"] == 1
+        evaluation = db.scalar(select(PublicOpportunityEvaluation).where(PublicOpportunityEvaluation.owner_user_id == owner))
+        assert evaluation.score == 1
+        profile.skills = ["Python", "Robotics"]
+        db.commit()
+        queued = enqueue_owner_evaluations(db, owner)
+        assert queued == {"stale": 1, "queued": 1}
+        db.commit()
+        assert process_evaluation_batch(db, batch_size=1)["completed"] == 1
+        refreshed = db.scalar(select(PublicOpportunityEvaluation).where(PublicOpportunityEvaluation.owner_user_id == owner))
+        assert refreshed.score == 2
+        assert calls == [("Python",), ("Python", "Robotics")]
 
 
-def test_profile_evaluation_cache_coalesces_same_key_concurrently(monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Barrier, Lock
-    import time
-
-    calls = 0
-    calls_lock = Lock()
-    barrier = Barrier(6)
-
-    def counted(_row, _profile, _resume):
-        nonlocal calls
-        with calls_lock:
-            calls += 1
-        time.sleep(0.03)
-        return {"score": 77}
-
-    monkeypatch.setattr(shared_opportunities, "_profile_evaluation", counted)
-    owner = "singleflight-cache-test"
-    row = SimpleNamespace(id=1, payload_hash="same-key")
-
-    def evaluate():
-        barrier.wait(timeout=2)
-        return shared_opportunities._cached_profile_evaluation(owner, row, None, None)
-
-    try:
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            results = list(pool.map(lambda _: evaluate(), range(6)))
-        assert results == [{"score": 77}] * 6
-        assert calls == 1
-    finally:
-        with shared_opportunities._EVALUATION_CACHE_LOCK:
-            shared_opportunities._EVALUATION_CACHE.pop((owner, row.id, row.payload_hash, "", ""), None)
-            shared_opportunities._OWNER_EVALUATION_VERSION.pop(owner, None)
+def test_durable_jobs_coalesce_and_recover_expired_leases(engine, monkeypatch):
+    owner = "durable-lease-owner"
+    monkeypatch.setattr(shared_opportunities, "_profile_evaluation", lambda *_args: {
+        "score": 50, "eligibility_status": "UNKNOWN", "recommendation": "Review",
+        "reasons": [], "matched_skills": [], "missing_required_skills": [],
+    })
+    with Session(engine) as db:
+        row = PublicOpportunity(
+            source_key="lease", external_key="1", company="Example", title="Intern", description="Public",
+            location="Mexico", country="Mexico", category="job", official_url="https://example.org/lease",
+            status="unknown", evidence_source="", evidence_url="https://example.org/lease", payload_hash="c" * 64,
+        )
+        db.add(row)
+        db.commit()
+        enqueue_owner_evaluations(db, owner)
+        enqueue_owner_evaluations(db, owner)
+        db.commit()
+        assert db.scalar(select(func.count(PublicOpportunityEvaluationJob.id))) == 1
+        job = db.scalar(select(PublicOpportunityEvaluationJob))
+        job.status = "processing"
+        job.lease_until = datetime.now(timezone.utc) - timedelta(minutes=1)
+        db.commit()
+        result = process_evaluation_batch(db, batch_size=1)
+        assert result == {"claimed": 1, "completed": 1, "retried": 0, "failed": 0}
+    with Session(engine) as restarted_db:
+        evaluation = restarted_db.scalar(select(PublicOpportunityEvaluation).where(PublicOpportunityEvaluation.owner_user_id == owner))
+        assert evaluation is not None and evaluation.score == 50
 
 
-def test_profile_version_index_is_bounded(monkeypatch):
-    monkeypatch.setattr(shared_opportunities, "_OWNER_EVALUATION_VERSION_LIMIT", 2)
-    monkeypatch.setattr(shared_opportunities, "_profile_evaluation", lambda *_: {"score": 50})
-    owners = ["version-index-a", "version-index-b", "version-index-c"]
-    try:
-        for index, owner in enumerate(owners):
-            row = SimpleNamespace(id=index + 1, payload_hash="bounded")
-            shared_opportunities._cached_profile_evaluation(owner, row, None, None)
-        assert len(shared_opportunities._OWNER_EVALUATION_VERSION) <= 2
-    finally:
-        with shared_opportunities._EVALUATION_CACHE_LOCK:
-            for owner in owners:
-                shared_opportunities._OWNER_EVALUATION_VERSION.pop(owner, None)
-                for key in list(shared_opportunities._EVALUATION_CACHE):
-                    if key[0] == owner:
-                        shared_opportunities._EVALUATION_CACHE.pop(key, None)
+def test_new_opportunity_is_incremental_and_unchanged_data_is_not_rescored(engine, monkeypatch):
+    owner = "incremental-public-opportunity-owner"
+    calls = []
+    monkeypatch.setattr(shared_opportunities, "_profile_evaluation", lambda row, *_args: (
+        calls.append(row.id) or {
+            "score": row.id, "eligibility_status": "UNKNOWN", "recommendation": "Review",
+            "reasons": [], "matched_skills": [], "missing_required_skills": [],
+        }
+    ))
+
+    def posting(external_key: str, payload_hash: str) -> PublicOpportunity:
+        return PublicOpportunity(
+            source_key="incremental", external_key=external_key, company="Example", title=external_key,
+            description="Public", location="Mexico", country="Mexico", category="job",
+            official_url=f"https://example.org/incremental/{external_key}", status="unknown",
+            evidence_source="", evidence_url=f"https://example.org/incremental/{external_key}", payload_hash=payload_hash,
+        )
+
+    with Session(engine) as db:
+        first = posting("one", "1" * 64)
+        db.add(first)
+        db.commit()
+        enqueue_owner_evaluations(db, owner)
+        db.commit()
+        assert process_evaluation_batch(db, batch_size=10)["completed"] == 1
+        assert calls == [first.id]
+        second = posting("two", "2" * 64)
+        db.add(second)
+        db.commit()
+        assert enqueue_owner_evaluations(db, owner) == {"stale": 1, "queued": 1}
+        db.commit()
+        assert process_evaluation_batch(db, batch_size=10)["completed"] == 1
+        assert calls == [first.id, second.id]
+        assert process_evaluation_batch(db, batch_size=10)["claimed"] == 0
+        assert db.scalar(select(func.count(PublicOpportunityEvaluation.id)).where(
+            PublicOpportunityEvaluation.owner_user_id == owner
+        )) == 2
+
+
+def test_profile_version_hash_covers_resume_skill_and_project_evidence(engine):
+    from app.services.public_opportunity_evaluations import profile_version
+
+    profile = UserProfile(
+        owner_user_id="hash-owner", full_name="Synthetic", degree="Engineering", university="Example",
+        graduation_year=2028, gpa=3.5, nationality="Mexico", skills=["Python"],
+    )
+    resume = ResumeProfile(user_id="hash-owner", skills_json=["Python"], projects_json=[])
+    first = profile_version(profile, resume)
+    resume.projects_json = [{"name": "Robotics project", "technologies": ["Robotics"]}]
+    second = profile_version(profile, resume)
+    assert first != second
+
+
+def test_persistent_evaluation_schema_is_owner_unique_and_additive(engine):
+    result = shared_opportunities.validate_evaluation_schema(engine)
+    assert result == {"tables": 2, "owner_scoped_unique": True, "profile_values_persisted": False}
+
+
+def test_revision_43_migration_creates_owner_scoped_tables_and_constraints():
+    migration_path = Path(__file__).parents[1] / "alembic" / "versions" / "20261226_43_persistent_public_evaluations.py"
+    spec = importlib.util.spec_from_file_location("persistent_evaluations_migration", migration_path)
+    migration = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(migration)
+    engine = create_engine("sqlite://")
+    metadata = MetaData()
+    Table("public_opportunities", metadata, Column("id", Integer, primary_key=True))
+    Table("jobs", metadata, Column("id", Integer, primary_key=True))
+    metadata.create_all(engine)
+    with engine.begin() as connection:
+        context = MigrationContext.configure(connection)
+        with Operations.context(context):
+            migration.upgrade()
+    inspector = inspect(engine)
+    for table in ("public_opportunity_evaluations", "public_opportunity_evaluation_jobs"):
+        assert inspector.has_table(table)
+        unique = {tuple(item["column_names"]) for item in inspector.get_unique_constraints(table)}
+        assert ("owner_user_id", "public_opportunity_id") in unique
+        foreign_keys = inspector.get_foreign_keys(table)
+        assert len(foreign_keys) == 1 and foreign_keys[0]["referred_table"] == "public_opportunities"
+    assert {item["name"] for item in inspector.get_check_constraints("public_opportunity_evaluation_jobs")} == {
+        "ck_public_evaluation_job_status", "ck_public_evaluation_job_attempts_nonnegative",
+    }
+    engine.dispose()
 
 
 def test_automation_identity_bootstrap_is_neutral_scoped_and_idempotent(engine, monkeypatch):

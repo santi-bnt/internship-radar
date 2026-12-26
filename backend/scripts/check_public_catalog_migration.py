@@ -9,6 +9,7 @@ TARGET_PREDECESSORS = {
     "20261104_33": {"20261101_32"},
     "20261222_41": {"20261104_33", "20261112_40"},
     "20261223_42": {"20261222_41"},
+    "20261226_43": {"20261223_42"},
 }
 
 
@@ -55,6 +56,12 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("public_opportunities already exists; inspect it instead of rerunning migration")
     elif args.target == "20261223_42" and ("public_opportunities" not in tables or "public_opportunity_tracking" in tables):
         raise SystemExit("Revision 41 catalog must exist and per-user tracking must be absent before revision 42")
+    elif args.target == "20261226_43":
+        required = {"public_opportunities", "public_opportunity_tracking"}
+        if not required.issubset(tables):
+            raise SystemExit("Revisions 41 and 42 must exist before persistent public evaluations")
+        if {"public_opportunity_evaluations", "public_opportunity_evaluation_jobs"} & tables:
+            raise SystemExit("Persistent evaluation tables already exist; inspect partial state instead of applying revision 43")
     elif args.target == "20261104_33":
         required_job_columns = {"owner_user_id", "source_name", "source_url", "external_id", "description", "first_seen_at", "last_seen_at", "last_checked_at"}
         if "jobs" not in tables or not required_job_columns.issubset({column["name"] for column in inspector.get_columns("jobs")}):
@@ -67,6 +74,10 @@ def main(argv: list[str] | None = None) -> int:
         from app.services.public_opportunity_catalog import validate_public_catalog_schema
 
         validate_public_catalog_schema(engine)
+    elif args.target == "20261226_43":
+        from app.services.shared_opportunities import validate_tracking_schema
+
+        validate_tracking_schema(engine)
     with engine.connect() as connection:
         can_create = connection.execute(text("SELECT has_schema_privilege(current_user, 'public', 'CREATE')")).scalar_one()
     if not can_create:
