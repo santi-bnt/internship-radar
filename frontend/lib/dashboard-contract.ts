@@ -31,6 +31,7 @@ export function isStatsResponse(value: unknown): value is Stats {
   ].every(count)
     && record(catalog.by_country)
     && record(catalog.by_category)
+    && (catalog.recommendations_status === "ready" || catalog.recommendations_status === "calculating")
     && Array.isArray(catalog.best_matches)
     && catalog.best_matches.every(summaryItem)
     && Array.isArray(catalog.recent)

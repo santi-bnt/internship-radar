@@ -207,6 +207,7 @@ export interface OpportunityCatalogSummary {
   public_verified_open: number;
   public_unknown_status_or_evidence: number;
   favorites: number;
+  recommendations_status: "ready" | "calculating";
   best_matches: OpportunitySummaryItem[];
   recent: OpportunitySummaryItem[];
 }

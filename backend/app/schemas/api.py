@@ -846,6 +846,7 @@ class OpportunityCatalogSummaryRead(BaseModel):
     public_verified_open: int
     public_unknown_status_or_evidence: int
     favorites: int
+    recommendations_status: str
     best_matches: list[OpportunitySummaryItem]
     recent: list[OpportunitySummaryItem]
 

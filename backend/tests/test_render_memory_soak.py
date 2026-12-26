@@ -15,8 +15,9 @@ from app.core.config import settings
 from app.db.init_db import init_db
 from app.db.session import SessionLocal
 from app.main import app
-from app.models import AuthorizedAccount
+from app.models import AuthorizedAccount, PublicOpportunity
 from app.security import identity
+from app.services.shared_opportunities import _profile_evaluation
 from scripts import render_memory_soak as soak
 
 
@@ -92,6 +93,68 @@ def test_soak_identities_reach_protected_routes_and_bad_credentials_stay_rejecte
             AuthorizedAccount.user_id.in_((soak.OWNER_A, soak.OWNER_B)),
         ))
         db.commit()
+
+
+def test_controlled_profiles_score_the_same_synthetic_opportunity_differently():
+    profile_a, resume_a = soak.synthetic_profile(
+        soak.OWNER_A, skills=["Python", "C++", "Robotics", "Control Systems"]
+    )
+    profile_b, resume_b = soak.synthetic_profile(soak.OWNER_B, skills=["Music History"])
+    opportunity = PublicOpportunity(
+        id=77,
+        source_key="synthetic-memory-test",
+        external_key="same-opportunity",
+        company="Synthetic Robotics Lab",
+        title="Robotics Embedded Internship",
+        description="A synthetic internship requiring Python, C++, robotics, and control systems.",
+        location="Austin, United States",
+        country="United States",
+        category="job",
+        official_url="https://example.test/same-opportunity",
+        deadline=None,
+        status="open",
+        evidence_source="synthetic evidence",
+        evidence_url="https://example.test/evidence",
+        evidence_checked_at=None,
+        payload_hash="a" * 64,
+        imported_at=None,
+    )
+
+    evaluation_a = _profile_evaluation(opportunity, profile_a, resume_a)
+    evaluation_b = _profile_evaluation(opportunity, profile_b, resume_b)
+
+    assert opportunity.id == 77
+    assert evaluation_a["score"] == 67
+    assert evaluation_b["score"] == 59
+    assert evaluation_a["matched_skills"]
+    assert evaluation_b["matched_skills"] == []
+    assert evaluation_a["score"] > evaluation_b["score"]
+
+
+def test_recovered_health_request_clears_stale_failed_request():
+    class Response:
+        status_code = 200
+        headers = {"x-request-id": "recovered-health"}
+
+    class Client:
+        def __init__(self):
+            self.calls = 0
+
+        def request(self, *_args, **_kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                raise soak.httpx.ReadError("transient health read")
+            return Response()
+
+    report = {"phase": "start_backend:1412", "requests": []}
+    client = Client()
+    with pytest.raises(soak.httpx.ReadError):
+        soak.request(client, "/health", {}, report=report)
+    assert report["failed_request"]["route"] == "/health"
+
+    response, _ = soak.request(client, "/health", {}, report=report)
+    assert response.status_code == 200
+    assert "failed_request" not in report
 
 
 def test_soak_writes_partial_json_report_and_cleans_container_on_failure(monkeypatch):
@@ -279,6 +342,11 @@ def test_container_diagnostics_keep_only_allowlisted_sanitized_sql_telemetry(mon
         "active_at_start=1 active_after=0 sql_queries=4 "
         f"memory_before={memory} memory_after={memory} email=private@example.test"
     )
+    scoring_line = (
+        "scoring_stages operation=owner_projection candidates=3 scored_or_cached=3 scoring_ms=2.0 total_ms=4.0 "
+        "normalization_calls=3 normalization_ms=0.7 eligibility_calls=3 eligibility_ms=0.8"
+    )
+    memory_line = "memory_operation request_id=synthetic-request operation=dashboard_catalog_summary duration_ms=5.0 records=1412"
 
     def fake_run(command, **_kwargs):
         if command[:2] == ["docker", "inspect"]:
@@ -288,7 +356,7 @@ def test_container_diagnostics_keep_only_allowlisted_sanitized_sql_telemetry(mon
                 "HostConfig": {"Memory": 536870912},
             }])
         if command[:2] == ["docker", "logs"]:
-            return line
+            return f"{line}\n{scoring_line}\n{memory_line}"
         if command[:4] == ["docker", "exec", soak.BACKEND_NAME, "cat"]:
             return "Name: python\nVmRSS: 102400 kB\nVmHWM: 122880 kB\n"
         return ""
@@ -312,4 +380,47 @@ def test_container_diagnostics_keep_only_allowlisted_sanitized_sql_telemetry(mon
     diagnostic = report["container_diagnostics"][0]
     assert diagnostic["state"]["restart_count"] == 0
     assert diagnostic["sanitized_container_logs"][0]["route"] == "/api/stats"
+    assert diagnostic["sanitized_container_logs"][1]["operation"] == "owner_projection"
+    assert diagnostic["sanitized_container_logs"][1]["normalization_calls"] == "3"
+    assert diagnostic["sanitized_container_logs"][2]["event"] == "memory_operation"
+    assert report["http_telemetry"][0]["sql_queries"] == "4"
     assert "private@example.test" not in json.dumps(diagnostic)
+
+
+def test_scoring_stage_metrics_aggregate_counts_and_duration_without_content(caplog):
+    from app.services.memory_metrics import record_scoring_stage, scoring_stage_scope
+
+    with caplog.at_level("INFO", logger="internship_radar.memory"):
+        with scoring_stage_scope("synthetic_projection"):
+            record_scoring_stage("skills", 2.5)
+            record_scoring_stage("skills", 1.5)
+
+    assert "operation=synthetic_projection" in caplog.text
+    assert "skills_calls=2 skills_ms=4.0" in caplog.text
+    assert "Synthetic Candidate" not in caplog.text
+
+
+def test_backend_startup_enables_application_telemetry_on_stdout(monkeypatch):
+    commands = []
+    monkeypatch.setattr(soak, "run", lambda command, **_kwargs: commands.append(command) or "")
+    monkeypatch.setattr(soak, "time", soak.time)
+    # The fake Docker command also needs health to return immediately.
+    class Response:
+        status_code = 200
+        headers = {}
+
+    class Client:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def request(self, *_args, **_kwargs):
+            return Response()
+
+    monkeypatch.setattr(soak.httpx, "Client", Client)
+    soak.start_backend("synthetic-image")
+    python_code = commands[1][commands[1].index("python") + 2]
+    assert "logging.basicConfig(level=logging.INFO,stream=sys.stdout" in python_code
+    assert "log_config=None" in python_code

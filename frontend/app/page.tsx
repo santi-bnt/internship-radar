@@ -73,7 +73,7 @@ const emptyStats: Stats = {
   opportunity_catalog: {
     total_unique: 0, private_unique: 0, shared_unique: 0, by_country: {}, by_category: {},
     guadalajara_zmg: 0, public_verified_open: 0, public_unknown_status_or_evidence: 0,
-    favorites: 0, best_matches: [], recent: [],
+    favorites: 0, recommendations_status: "calculating", best_matches: [], recent: [],
   },
 };
 
@@ -384,7 +384,7 @@ export default function DashboardPage() {
           <div><strong>{catalogNumber(stats.applications)}</strong><span>Your applications</span></div>
         </div>
         <div className="catalog-highlights">
-          <div><h3>Best profile matches</h3>{catalog?.best_matches.length ? catalog.best_matches.map((item) => <Link key={`${item.id}:${item.official_url}`} href={summaryLink(item)}><strong>{item.program}</strong><span>{item.organization} · {item.country} · {item.fit_score === null ? "Review profile" : `${item.fit_score}/100`} · {item.eligibility_status}</span></Link>) : <p className="muted">{hasValidDashboardData ? "No opportunities are available yet." : "Opportunity summary unavailable; the API response needs attention."}</p>}</div>
+          <div><h3>Best profile matches</h3>{catalog?.recommendations_status === "calculating" && <p className="muted" role="status">Refreshing personalized matches across shared opportunities…</p>}{catalog?.best_matches.length ? catalog.best_matches.map((item) => <Link key={`${item.id}:${item.official_url}`} href={summaryLink(item)}><strong>{item.program}</strong><span>{item.organization} · {item.country} · {item.fit_score === null ? "Review profile" : `${item.fit_score}/100`} · {item.eligibility_status}</span></Link>) : !hasValidDashboardData ? <p className="muted">Opportunity summary unavailable; the API response needs attention.</p> : catalog?.recommendations_status === "calculating" ? null : <p className="muted">No opportunities are available yet.</p>}</div>
           <div><h3>Recently added</h3>{catalog?.recent.length ? catalog.recent.map((item) => <Link key={`${item.id}:${item.official_url}`} href={summaryLink(item)}><strong>{item.program}</strong><span>{item.organization} · {item.country} · {item.status}</span></Link>) : <p className="muted">{hasValidDashboardData ? "No recent opportunities." : "Waiting for a valid dashboard response."}</p>}</div>
         </div>
         <p className="muted">Unknown posting status is shown as pending and is excluded from verified open counts.</p>

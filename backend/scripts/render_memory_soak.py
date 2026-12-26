@@ -52,6 +52,7 @@ def safe_database_guard() -> None:
 
 
 def synthetic_profile(owner: str, *, skills: list[str]) -> tuple[UserProfile, ResumeProfile]:
+    evidence_label = "Relevant Skills" if skills else "No Recorded Skills"
     profile = UserProfile(
         owner_user_id=owner,
         full_name="Synthetic Memory Candidate",
@@ -62,7 +63,7 @@ def synthetic_profile(owner: str, *, skills: list[str]) -> tuple[UserProfile, Re
         nationality="Mexico",
         citizenship_country="Mexico",
         skills=skills,
-        projects=[{"name": "Synthetic Embedded Project", "details": "Public test-only project."}],
+        projects=[{"name": f"Synthetic {evidence_label} Project", "details": "Public test-only evidence."}],
         preferred_roles=["Robotics Intern"],
     )
     resume = ResumeProfile(
@@ -79,10 +80,11 @@ def synthetic_profile(owner: str, *, skills: list[str]) -> tuple[UserProfile, Re
             "coursework": ["Embedded Systems", "Control Systems"],
         }],
         skills_json=skills,
-        projects_json=[
-            {"name": "Synthetic Embedded Control System", "technologies": ["C++", "Python", "Robotics", "Control Systems"], "bullets": ["Built a synthetic test controller.", "Validated simulated system behavior."]},
-            {"name": "Synthetic Research Data Pipeline", "technologies": ["Python", "Data Analysis"], "bullets": ["Processed synthetic research records.", "Added repeatable validation checks."]},
-        ],
+        projects_json=[{
+            "name": f"Synthetic {evidence_label} Project",
+            "technologies": list(skills),
+            "bullets": ["Recorded synthetic benchmark evidence.", "Validated a repeatable test result."],
+        }],
     )
     return profile, resume
 
@@ -175,8 +177,13 @@ def start_backend(image: str, report: dict | None = None) -> None:
         "-e", "SCHEDULER_ENABLED=false", "-e", "SEARCH_SCHEDULER_ENABLED=false",
         "-e", "LOCAL_DEVELOPMENT_MODE=false", "-e", "RESUME_GENERATION_GLOBAL_CONCURRENCY=1",
         image,
-        "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000",
-        "--lifespan", "off", "--limit-concurrency", "4", "--timeout-keep-alive", "5",
+        "python", "-c",
+        (
+            "import logging,sys,uvicorn; "
+            "logging.basicConfig(level=logging.INFO,stream=sys.stdout,format='%(message)s',force=True); "
+            "uvicorn.run('app.main:app',host='0.0.0.0',port=8000,lifespan='off',"
+            "limit_concurrency=4,timeout_keep_alive=5,log_config=None,access_log=False)"
+        ),
     ])
     deadline = time.monotonic() + 120
     health_timeout = httpx.Timeout(connect=1.0, read=2.0, write=2.0, pool=1.0)
@@ -275,10 +282,31 @@ def capture_container_diagnostics(report: dict, phase: str) -> None:
     allowed = {"request_id", "code_version", "method", "route", "status", "duration_ms",
                "active_at_start", "active_after", "sql_queries", "memory_before", "memory_after"}
     telemetry: list[dict[str, str]] = []
+    sanitized_logs: list[dict[str, str]] = []
     for line in logs.splitlines():
-        if "http_request " not in line:
+        if "http_request " not in line and "scoring_stages " not in line and "memory_operation " not in line:
             continue
         fields = dict(re.findall(r"([a-z_]+)=([^\s]+)", line))
+        event_type = (
+            "http_request" if "http_request " in line
+            else "scoring_stages" if "scoring_stages " in line
+            else "memory_operation"
+        )
+        if event_type in {"scoring_stages", "memory_operation"}:
+            stage_allowed = {
+                "request_id", "operation", "records", "cached_scores", "recommendations", "candidates",
+                "scored_or_cached", "scoring_ms", "total_ms", "duration_ms", "failed", "error_type",
+            }
+            for stage in (
+                "normalization", "eligibility", "skills", "freshness", "decision_and_result",
+                "evaluation", "job_materialization", "response_materialization", "deduplication",
+                "score_cache_hit", "score_cache_miss", "score_cache_wait",
+            ):
+                stage_allowed.update({f"{stage}_calls", f"{stage}_ms"})
+            clean_stage = {"event": event_type, **{key: value for key, value in fields.items() if key in stage_allowed}}
+            if clean_stage.get("operation"):
+                sanitized_logs.append(clean_stage)
+            continue
         for label in ("memory_before", "memory_after"):
             snapshot = re.search(rf"{label}=(\{{.*?\}})(?=\s+[a-z_]+=|$)", line)
             if snapshot:
@@ -288,6 +316,7 @@ def capture_container_diagnostics(report: dict, phase: str) -> None:
             clean["route"] = route_name(clean["route"])
         if clean:
             telemetry.append(clean)
+            sanitized_logs.append({"event": event_type, **clean})
     by_id = {item.get("request_id"): item for item in telemetry if item.get("request_id")}
     for attempt in report.get("requests", []):
         match = by_id.get(attempt.get("request_id"))
@@ -309,8 +338,24 @@ def capture_container_diagnostics(report: dict, phase: str) -> None:
         "captured_at": datetime.now(timezone.utc).isoformat(),
         "state": state_summary,
         "http_telemetry": telemetry[-200:],
-        "sanitized_container_logs": telemetry[-200:],
+        "sanitized_container_logs": sanitized_logs[-500:],
     })
+    http_by_id = {
+        item.get("request_id"): item
+        for item in report.get("http_telemetry", [])
+        if item.get("request_id")
+    }
+    http_by_id.update({item.get("request_id"): item for item in telemetry if item.get("request_id")})
+    report["http_telemetry"] = list(http_by_id.values())[-500:]
+    sanitized_by_key = {
+        (item.get("event"), item.get("request_id"), json.dumps(item, sort_keys=True)): item
+        for item in report.get("sanitized_container_logs", [])
+    }
+    sanitized_by_key.update({
+        (item.get("event"), item.get("request_id"), json.dumps(item, sort_keys=True)): item
+        for item in sanitized_logs
+    })
+    report["sanitized_container_logs"] = list(sanitized_by_key.values())[-1000:]
     record_last_measurement(report)
     persist_report(report)
 
@@ -405,6 +450,14 @@ def request(
     attempt.update({"status": response.status_code, "duration_ms": round(elapsed * 1000, 1),
                     "request_id": response.headers.get("x-request-id")})
     if report is not None:
+        failed = report.get("failed_request")
+        if (
+            failed
+            and failed.get("method") == attempt["method"]
+            and failed.get("route") == attempt["route"]
+            and response.status_code < 400
+        ):
+            report.pop("failed_request", None)
         report.pop("active_request", None)
         persist_report(report)
     return response, elapsed
@@ -449,15 +502,27 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
                     raise RuntimeError(f"{key} total {data['total']} != expected {expected_count} at size {size}.")
             elif key == "research" and data["total"] != expected["research"]:
                 raise RuntimeError(f"Research total {data['total']} != expected {expected['research']} at size {size}.")
-        first, _ = request(client, "/api/opportunities/page?q=Robotics%20Embedded%20Internship&page_size=1", identity_headers(EMAIL_A, OWNER_A), report=report)
-        second, _ = request(client, "/api/opportunities/page?q=Robotics%20Embedded%20Internship&page_size=1", identity_headers(EMAIL_B, OWNER_B), report=report)
+        first, first_elapsed = request(client, "/api/opportunities/page?q=Robotics%20Embedded%20Internship&page_size=1", identity_headers(EMAIL_A, OWNER_A), report=report)
+        second, second_elapsed = request(client, "/api/opportunities/page?q=Robotics%20Embedded%20Internship&page_size=1", identity_headers(EMAIL_B, OWNER_B), report=report)
         if first.status_code != 200 or second.status_code != 200:
             raise RuntimeError("Profile-specific scoring request failed.")
-        first_score = first.json()["items"][0]["fit_score"]
-        second_score = second.json()["items"][0]["fit_score"]
+        first_items = {item["id"]: item for item in first.json().get("items", [])}
+        second_items = {item["id"]: item for item in second.json().get("items", [])}
+        same_opportunities = first_items.keys() & second_items.keys()
+        if len(same_opportunities) != 1:
+            raise RuntimeError("Scoring regression did not select exactly one shared opportunity identity for both profiles.")
+        opportunity_id = same_opportunities.pop()
+        first_score = first_items[opportunity_id]["fit_score"]
+        second_score = second_items[opportunity_id]["fit_score"]
         if first_score == second_score:
-            raise RuntimeError("Different synthetic profiles unexpectedly received identical scores.")
-        results["profile_scores"] = {"owner_a": first_score, "owner_b": second_score}
+            raise RuntimeError("Controlled profiles unexpectedly received identical scores for the same opportunity.")
+        results["profile_scores"] = {
+            "same_opportunity_id": opportunity_id,
+            "owner_a": first_score,
+            "owner_b": second_score,
+            "owner_a_cold_or_warm_latency_ms": round(first_elapsed * 1000, 1),
+            "owner_b_cold_or_warm_latency_ms": round(second_elapsed * 1000, 1),
+        }
         favorite_a, _ = request(client, "/api/opportunities/page?favorite=true&page_size=5", identity_headers(EMAIL_A, OWNER_A), report=report)
         favorite_b, _ = request(client, "/api/opportunities/page?favorite=true&page_size=5", identity_headers(EMAIL_B, OWNER_B), report=report)
         if favorite_a.status_code != 200 or favorite_b.status_code != 200 or favorite_a.json()["total"] != 1 or favorite_b.json()["total"] != 0:
@@ -589,6 +654,8 @@ def main() -> int:
         "phase": "initialize",
         "scale": [],
         "requests": [],
+        "http_telemetry": [],
+        "sanitized_container_logs": [],
         "report_path": args.report,
         "mode": args.mode,
     }

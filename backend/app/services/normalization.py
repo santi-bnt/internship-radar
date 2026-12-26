@@ -4,12 +4,50 @@ import hashlib
 import ipaddress
 import json
 import re
+import contextvars
+from contextlib import contextmanager
+import threading
 from datetime import datetime, timezone
 from html import unescape
 from typing import Any
 from urllib.parse import urlparse
 
 import bleach
+from bleach.sanitizer import Cleaner
+
+_SCOPED_CLEAN_TEXT_CACHE: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
+    "scoped_clean_text_cache", default=None
+)
+_SCOPED_TOKEN_CACHE: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
+    "scoped_normalized_token_cache", default=None
+)
+_CLEANER_LOCAL = threading.local()
+
+
+def _text_cleaner() -> Cleaner:
+    cleaner = getattr(_CLEANER_LOCAL, "cleaner", None)
+    if cleaner is None:
+        cleaner = Cleaner(tags=[], strip=True)
+        _CLEANER_LOCAL.cleaner = cleaner
+    return cleaner
+
+
+@contextmanager
+def scoped_clean_text_cache():
+    """Memoize repeated sanitization only for one scoring operation.
+
+    Profile and posting text may be personal. Keeping the cache in a context
+    that is reset immediately after one evaluation avoids a process-global
+    cache retaining user data while eliminating repeated HTML parsing inside
+    a single deterministic scoring pass.
+    """
+    clean_token = _SCOPED_CLEAN_TEXT_CACHE.set({})
+    normalized_token = _SCOPED_TOKEN_CACHE.set({})
+    try:
+        yield
+    finally:
+        _SCOPED_TOKEN_CACHE.reset(normalized_token)
+        _SCOPED_CLEAN_TEXT_CACHE.reset(clean_token)
 
 
 COUNTRY_HINTS = {
@@ -33,14 +71,22 @@ COUNTRY_HINTS = {
 def clean_text(value: str | None) -> str:
     if not value:
         return ""
+    cache = _SCOPED_CLEAN_TEXT_CACHE.get()
+    if cache is not None:
+        cached = cache.get(value)
+        if cached is not None:
+            return cached
     decoded = value
     for _ in range(3):
         next_value = unescape(decoded)
         if next_value == decoded:
             break
         decoded = next_value
-    text = unescape(bleach.clean(decoded, tags=[], strip=True))
-    return re.sub(r"\s+", " ", text).strip()
+    text = unescape(_text_cleaner().clean(decoded))
+    result = re.sub(r"\s+", " ", text).strip()
+    if cache is not None:
+        cache[value] = result
+    return result
 
 
 def clean_job_content(value: str | None) -> str:
@@ -65,9 +111,17 @@ def clean_job_content(value: str | None) -> str:
 
 
 def normalized_token(value: str | None) -> str:
+    cache = _SCOPED_TOKEN_CACHE.get()
+    if value and cache is not None:
+        cached = cache.get(value)
+        if cached is not None:
+            return cached
     text = clean_text(value).lower()
     text = re.sub(r"[^a-z0-9]+", " ", text)
-    return re.sub(r"\s+", " ", text).strip()
+    result = re.sub(r"\s+", " ", text).strip()
+    if value and cache is not None:
+        cache[value] = result
+    return result
 
 
 def normalize_title(value: str) -> str:
