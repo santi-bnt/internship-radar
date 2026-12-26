@@ -462,9 +462,11 @@ def test_smoke_mode_skips_scale_expansion_and_sustained_soak(monkeypatch):
         status_code = 200
         headers = {"x-request-id": "synthetic-restart"}
 
-        @staticmethod
-        def json():
-            return {"opportunity_catalog": {"total_unique": 1412}}
+        def __init__(self, payload):
+            self.payload = payload
+
+        def json(self):
+            return self.payload
 
     seeded_sizes = []
 
@@ -473,7 +475,20 @@ def test_smoke_mode_skips_scale_expansion_and_sustained_soak(monkeypatch):
         return {"total": size}
 
     def check_scale(size, _expected, report):
-        report["scale"].append({"size": size, "endpoints": {"all_smoke_probes": "passed"}})
+        report["scale"].append({
+            "size": size,
+            "endpoints": {"all_smoke_probes": "passed"},
+            "profile_scores": {"same_opportunity_id": -1, "owner_a": 67, "owner_b": 59},
+        })
+
+    def request_stub(_client, path, headers, **_kwargs):
+        if path == "/health":
+            return Response({"status": "ok"}), 0.01
+        if path == "/api/stats":
+            return Response({"opportunity_catalog": {"total_unique": 1412}}), 0.01
+        owner = _payload(headers["x-user-identity"])["sub"]
+        score = 67 if owner == soak.OWNER_A else 59
+        return Response({"items": [{"id": -1, "fit_score": score}]}), 0.01
 
     monkeypatch.setattr(soak, "seed_database", seed)
     monkeypatch.setattr(soak, "start_backend", lambda _image, report=None: None)
@@ -481,7 +496,7 @@ def test_smoke_mode_skips_scale_expansion_and_sustained_soak(monkeypatch):
     monkeypatch.setattr(soak, "capture_container_diagnostics", lambda *_args: None)
     monkeypatch.setattr(soak, "record_last_measurement", lambda _report: None)
     monkeypatch.setattr(soak, "run", lambda *_args, **_kwargs: "")
-    monkeypatch.setattr(soak, "request", lambda *_args, **_kwargs: (Response(), 0.01))
+    monkeypatch.setattr(soak, "request", request_stub)
     monkeypatch.setattr(soak, "memory_mib", lambda: 110.0)
 
     with TemporaryDirectory(prefix="ir-memory-smoke-") as directory:
@@ -608,7 +623,9 @@ def test_full_benchmark_flow_handles_all_simulated_http_responses(monkeypatch, c
             }])
         if command[:4] == ["docker", "exec", "--workdir", "/app"]:
             worker_commands.append(command)
-            return json.dumps({"claimed": 2824, "completed": 2824, "retried": 0, "failed": 0})
+            if len(worker_commands) == 1:
+                return json.dumps({"claimed": 2824, "completed": 2824, "retried": 0, "failed": 0})
+            return json.dumps({"claimed": 0, "completed": 0, "retried": 0, "failed": 0})
         return ""
     monkeypatch.setattr(soak, "run", fake_run)
 
@@ -623,14 +640,16 @@ def test_full_benchmark_flow_handles_all_simulated_http_responses(monkeypatch, c
         report = json.loads(report_path.read_text(encoding="utf-8"))
 
     assert report["status"] == "passed"
-    assert len(worker_commands) == 1
+    assert len(worker_commands) == 2
     assert worker_commands[0][5:8] == ["python", "-m", "scripts.process_public_opportunity_evaluations"]
     assert report["scale"][0]["persistent_evaluation_batch"]["completed"] == 2824
+    assert report["scale"][0]["unchanged_evaluation_batch"]["completed"] == 0
     profile_scores = report["scale"][0]["profile_scores"]
     assert profile_scores["same_opportunity_id"] == -1
     assert profile_scores["owner_a"] == 67 and profile_scores["owner_b"] == 59
     assert report["soak"]["cycles"] == 2
     assert report["restart"]["status"] == "passed"
+    assert report["restart"]["persistent_scores"] == "passed"
     assert ("GET", "/api/opportunities/page") in simulated_client.routes
     assert ("POST", "/api/kospie/analyze") in simulated_client.routes
     assert ("GET", "/api/generated-resumes/10/pdf") in simulated_client.routes

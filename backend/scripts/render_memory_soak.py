@@ -644,6 +644,15 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
         if worker_result.get("completed") != size * 2 or worker_result.get("failed"):
             raise RuntimeError(f"Persistent evaluation batch did not finish the isolated fixture: {worker_result}")
         results["persistent_evaluation_batch"] = worker_result
+        noop_output = run([
+            "docker", "exec", "--workdir", "/app", BACKEND_NAME,
+            "python", "-m", "scripts.process_public_opportunity_evaluations",
+            "--batch-size", "100", "--max-batches", str(batch_limit), "--no-enqueue",
+        ])
+        noop_result = json.loads(noop_output)
+        if noop_result.get("claimed") != 0 or noop_result.get("completed") != 0 or noop_result.get("failed"):
+            raise RuntimeError(f"Unchanged evaluations were recalculated by an idempotent batch: {noop_result}")
+        results["unchanged_evaluation_batch"] = noop_result
         first, first_elapsed = request(client, "/api/opportunities/page?q=Robotics%20Embedded%20Internship&page_size=1", identity_headers(EMAIL_A, OWNER_A), report=report)
         second, second_elapsed = request(client, "/api/opportunities/page?q=Robotics%20Embedded%20Internship&page_size=1", identity_headers(EMAIL_B, OWNER_B), report=report)
         if first.status_code != 200 or second.status_code != 200:
@@ -665,6 +674,55 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
             "owner_a_cold_or_warm_latency_ms": round(first_elapsed * 1000, 1),
             "owner_b_cold_or_warm_latency_ms": round(second_elapsed * 1000, 1),
         }
+        if size == 10000:
+            from sqlalchemy.orm import Session
+
+            incremental = PublicOpportunity(
+                source_key="synthetic-memory-soak-incremental",
+                external_key=f"incremental-{size}",
+                company="Synthetic Incremental Company",
+                title="Synthetic Incremental Firmware Internship",
+                description="Synthetic test only. Required skills: Python, robotics, embedded systems.",
+                location="Guadalajara, Jalisco, Mexico",
+                country="Mexico",
+                category="job",
+                official_url=f"https://example.test/opportunities/{size}/incremental",
+                status="unknown",
+                evidence_source="",
+                evidence_url="",
+                payload_hash=hashlib.sha256(f"incremental-{size}".encode()).hexdigest(),
+            )
+            with Session(engine) as db:
+                db.add(incremental)
+                db.commit()
+                db.refresh(incremental)
+                incremental_id = incremental.id
+            incremental_query = "/api/opportunities/page?q=Synthetic%20Incremental%20Firmware%20Internship&page_size=1"
+            for email, owner in ((EMAIL_A, OWNER_A), (EMAIL_B, OWNER_B)):
+                queued_response, _ = request(client, incremental_query, identity_headers(email, owner), report=report)
+                if queued_response.status_code != 200 or not queued_response.json().get("items"):
+                    raise RuntimeError("New opportunity did not enter the per-profile evaluation path.")
+            incremental_output = run([
+                "docker", "exec", "--workdir", "/app", BACKEND_NAME,
+                "python", "-m", "scripts.process_public_opportunity_evaluations",
+                "--batch-size", "10", "--max-batches", "1", "--no-enqueue",
+            ])
+            incremental_result = json.loads(incremental_output)
+            if incremental_result.get("completed") != 2 or incremental_result.get("failed"):
+                raise RuntimeError(f"New opportunity was not evaluated incrementally for both profiles: {incremental_result}")
+            incremental_scores = []
+            for email, owner in ((EMAIL_A, OWNER_A), (EMAIL_B, OWNER_B)):
+                evaluated, _ = request(client, incremental_query, identity_headers(email, owner), report=report)
+                items = evaluated.json().get("items", []) if evaluated.status_code == 200 else []
+                if len(items) != 1 or items[0].get("id") != incremental_id:
+                    raise RuntimeError("Incremental evaluation did not preserve the new shared opportunity identity.")
+                incremental_scores.append(items[0].get("fit_score"))
+            results["incremental_evaluation"] = {
+                "new_opportunity_id": incremental_id,
+                "completed": incremental_result["completed"],
+                "owner_a_score": incremental_scores[0],
+                "owner_b_score": incremental_scores[1],
+            }
         favorite_a, _ = request(client, "/api/opportunities/page?favorite=true&page_size=5", identity_headers(EMAIL_A, OWNER_A), report=report)
         favorite_b, _ = request(client, "/api/opportunities/page?favorite=true&page_size=5", identity_headers(EMAIL_B, OWNER_B), report=report)
         if favorite_a.status_code != 200 or favorite_b.status_code != 200 or favorite_a.json()["total"] != 1 or favorite_b.json()["total"] != 0:
@@ -850,10 +908,23 @@ def main() -> int:
                 except httpx.HTTPError:
                     time.sleep(1)
             restarted, elapsed = request(client, "/api/stats", identity_headers(EMAIL_A, OWNER_A), report=report)
-        expected_final_size = sizes[-1]
+        expected_final_size = sizes[-1] + (1 if sizes[-1] == 10000 else 0)
         if restarted.status_code != 200 or restarted.json()["opportunity_catalog"]["total_unique"] != expected_final_size:
             raise RuntimeError("Persistent PostgreSQL catalog did not survive full backend restart.")
+        persisted_scores = report["scale"][-1]["profile_scores"]
+        score_query = "/api/opportunities/page?q=Robotics%20Embedded%20Internship&page_size=1"
+        after_restart = []
+        with httpx.Client() as client:
+            for email, owner in ((EMAIL_A, OWNER_A), (EMAIL_B, OWNER_B)):
+                response, _ = request(client, score_query, identity_headers(email, owner), report=report)
+                items = response.json().get("items", []) if response.status_code == 200 else []
+                if len(items) != 1 or items[0].get("id") != persisted_scores["same_opportunity_id"]:
+                    raise RuntimeError("Profile-specific score identity did not persist across backend restart.")
+                after_restart.append(items[0].get("fit_score"))
+        if after_restart != [persisted_scores["owner_a"], persisted_scores["owner_b"]]:
+            raise RuntimeError("Persisted profile-specific scores changed after backend restart.")
         report["restart"] = {"status": "passed", "cold_summary_ms": round(elapsed * 1000, 1), "memory_mib": round(memory_mib(), 1)}
+        report["restart"]["persistent_scores"] = "passed"
         capture_container_diagnostics(report, "before_cleanup")
         report["status"] = "passed"
         report["phase"] = "complete"
