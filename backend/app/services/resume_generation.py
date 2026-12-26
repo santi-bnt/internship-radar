@@ -15,10 +15,6 @@ from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlparse
 
-from jinja2 import Environment, FileSystemLoader, StrictUndefined
-from openai import OpenAI
-from pypdf import PdfReader
-
 from app.core.config import settings
 from app.schemas.api import (
     ModelTailoringOutput,
@@ -2110,6 +2106,8 @@ def generate_openai_content(
         f"JOB_REQUIREMENTS:\n{str(job.requirements or '')[:MAX_JOB_TEXT]}",
         *([f"TAILORING_PLAN:\n{tailoring_plan.model_dump_json()}"] if tailoring_plan is not None else []),
     ])
+    from openai import OpenAI
+
     client = OpenAI(api_key=settings.openai_api_key, timeout=settings.openai_timeout_seconds)
     instructions += (
         f" The server-selected resume focus is {classify_job(job)}; use this focus for the "
@@ -2164,6 +2162,8 @@ def generate_structured_content(job: Any, profile: Any) -> TailoredResumeContent
 
 
 def render_latex(content: TailoredResumeContent, profile: Any) -> str:
+    from jinja2 import Environment, FileSystemLoader, StrictUndefined
+
     environment = Environment(
         loader=FileSystemLoader(TEMPLATE_DIR),
         undefined=StrictUndefined,
@@ -2176,7 +2176,7 @@ def render_latex(content: TailoredResumeContent, profile: Any) -> str:
     return template.render(content=content.model_dump(), profile=_profile_dict(profile))
 
 
-def _validate_pdf_text(reader: PdfReader) -> str:
+def _validate_pdf_text(reader: Any) -> str:
     extracted = "\n".join(page.extract_text() or "" for page in reader.pages)
     if any(char in extracted for char in CORRUPT_CHARACTERS):
         raise RuntimeError("Compiled PDF contains corrupt or invisible Unicode characters.")
@@ -2211,6 +2211,8 @@ def _compile_latex_artifact(latex_source: str) -> tuple[bytes, int, float]:
         if not pdf_path.exists():
             raise RuntimeError("Tectonic did not produce a PDF.")
         pdf_bytes = pdf_path.read_bytes()
+        from pypdf import PdfReader
+
         reader = PdfReader(BytesIO(pdf_bytes))
         _validate_pdf_text(reader)
         page_count = len(reader.pages)
@@ -2237,6 +2239,8 @@ def _has_sparse_second_page(pdf_bytes: bytes) -> bool:
     """Identify a tiny spill, not a naturally substantial two-page CV."""
 
     try:
+        from pypdf import PdfReader
+
         reader = PdfReader(BytesIO(pdf_bytes))
     except Exception:
         # Test doubles and unexpected PDFs should keep the existing behavior.

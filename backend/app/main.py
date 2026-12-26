@@ -4,6 +4,8 @@ import asyncio
 import logging
 import hmac
 import secrets
+import time
+from uuid import uuid4
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -11,18 +13,13 @@ from typing import Literal
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import and_, case, event, func, or_, select
 from sqlalchemy.orm import Session, joinedload, selectinload
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.core.config import settings
 from app.db.init_db import init_db
-from app.db.session import SessionLocal, get_db
-from app.jobs.refresh import persist_analysis, refresh_all_sources, revalidate_existing_jobs
-from app.jobs.audit_santiago_opportunities import (
-    collect_official_audit_jobs,
-    upsert_verified_audit_jobs,
-)
+from app.db.session import SessionLocal, engine, get_db
 from app.jobs.scheduler import start_scheduler, stop_scheduler
 from app.models import (
     Application,
@@ -117,12 +114,15 @@ from app.services.job_lifecycle import (
     expire_past_deadline_jobs,
 )
 from app.services.normalization import validate_public_url
-from app.services.job_url_import import (
-    JobExtractionError,
-    extract_job_url,
-    persist_imported_job_for_all_profiles,
+from app.services.memory_metrics import (
+    begin_http_request,
+    bind_request_id,
+    code_version,
+    end_http_request,
+    log_startup_memory,
+    memory_snapshot,
+    reset_request_id,
 )
-from app.services.safe_job_fetch import JobFetchError, UnsafeJobURL
 from app.services.application_assistant import (
     FIELD_POLICIES,
     AUTO_FILL_REVIEW_QUESTION_KEYS,
@@ -193,9 +193,6 @@ from app.services.language_evidence import (
     language_certifications,
     resume_language_lines,
 )
-from app.jobs.target_search import search_target_companies
-from app.jobs.import_santiago_force_apply import ensure_santiago_requested_opportunities
-from app.services.search_runs import create_search_run, execute_search_run, fail_abandoned_search_runs
 from app.security.audit import audit_event
 from app.security.identity import (
     AuthenticatedIdentity,
@@ -214,6 +211,27 @@ from app.security.rate_limit import check_rate_limit, sensitive_operation
 
 
 logger = logging.getLogger(__name__)
+
+
+async def extract_job_url(url: str):
+    """Load document extraction only for an explicit URL-import request."""
+    from app.services.job_url_import import extract_job_url as extract
+
+    return await extract(url)
+
+
+async def revalidate_existing_jobs(*args, **kwargs):
+    """Load network revalidation code only when a user requests it."""
+    from app.jobs.refresh import revalidate_existing_jobs as revalidate
+
+    return await revalidate(*args, **kwargs)
+
+
+async def execute_search_run(run_id: int):
+    """Load discovery/search dependencies only when a run actually starts."""
+    from app.services.search_runs import execute_search_run as execute
+
+    return await execute(run_id)
 
 
 def _job_with_candidate_override(job_statement, user_id: str):
@@ -491,6 +509,7 @@ def _send_follow_up_safely(db: Session, application: Application) -> None:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    log_startup_memory(code_version())
     logger.info(
         "server_start environment=%s scheduler_enabled=%s search_scheduler_enabled=%s",
         settings.environment,
@@ -498,12 +517,16 @@ async def lifespan(_: FastAPI):
         settings.search_scheduler_enabled,
     )
     if settings.public_demo_mode:
+        from app.jobs.refresh import refresh_all_sources
+
         init_db()
         with SessionLocal() as db:
             seed_profile_and_sources(db)
             if db.scalar(select(Job.id).limit(1)) is None:
                 await refresh_all_sources(db, source_types={"local_json"})
     if settings.environment.strip().lower() != "production":
+        from app.jobs.refresh import persist_analysis, refresh_all_sources
+
         init_db()
         with SessionLocal() as db:
             seed_profile_and_sources(db)
@@ -539,6 +562,8 @@ async def lifespan(_: FastAPI):
             if db.scalar(select(Job.id).limit(1)) is None:
                 await refresh_all_sources(db, source_types={"local_json"})
     else:
+        from app.jobs.import_santiago_force_apply import ensure_santiago_requested_opportunities
+
         with SessionLocal() as db:
             # These exact records are Santiago-only. The upsert is idempotent
             # and never reads or writes Joshua's or Alonso's resume profiles.
@@ -720,6 +745,51 @@ async def protect_private_api(request: Request, call_next):
     return response
 
 
+def _count_sql_statement(*_args, **_kwargs) -> None:
+    from app.services.memory_metrics import record_sql_query
+
+    record_sql_query()
+
+
+event.listen(engine, "before_cursor_execute", _count_sql_statement)
+
+
+@app.middleware("http")
+async def observe_http_request(request: Request, call_next):
+    request_id = uuid4().hex
+    request_token = bind_request_id(request_id)
+    active = begin_http_request(request_id)
+    before = memory_snapshot()
+    started = time.perf_counter()
+    status_code = 500
+    try:
+        response = await call_next(request)
+        status_code = response.status_code
+        response.headers["X-Request-ID"] = request_id
+        response.headers["X-Code-Version"] = code_version()
+        return response
+    finally:
+        remaining, query_count = end_http_request(request_id)
+        after = memory_snapshot()
+        route = request.scope.get("route")
+        route_template = getattr(route, "path", "unmatched")
+        logger.info(
+            "http_request request_id=%s code_version=%s method=%s route=%s status=%s duration_ms=%.1f active_at_start=%s active_after=%s sql_queries=%s memory_before=%s memory_after=%s",
+            request_id,
+            code_version(),
+            request.method,
+            route_template,
+            status_code,
+            (time.perf_counter() - started) * 1000,
+            active,
+            remaining,
+            query_count,
+            before,
+            after,
+        )
+        reset_request_id(request_token)
+
+
 @app.get("/health")
 def health() -> dict[str, str | None]:
     # Render uses this as a liveness probe. It must never wait for PostgreSQL,
@@ -760,6 +830,8 @@ def update_profile(payload: ProfilePayload, user_id: str = Depends(require_priva
         for key, value in values.items():
             setattr(profile, key, value)
     db.flush()
+    from app.jobs.refresh import persist_analysis
+
     for job in db.scalars(select(Job).where(Job.owner_user_id == user_id).options(joinedload(Job.analysis))):
         persist_analysis(db, job, profile)
     db.commit()
@@ -2383,6 +2455,8 @@ async def create_criteria_search_run(
     user_id: str = Depends(require_private_api),
     db: Session = Depends(get_db),
 ) -> SearchRun:
+    from app.services.search_runs import create_search_run
+
     run = create_search_run(
         db,
         search_type="custom",
@@ -2411,6 +2485,8 @@ def list_search_runs(
     user_id: str = Depends(require_private_api),
     db: Session = Depends(get_db),
 ) -> list[SearchRun]:
+    from app.services.search_runs import fail_abandoned_search_runs
+
     if fail_abandoned_search_runs(db, owner_user_id=user_id):
         db.commit()
     return list(
@@ -2452,6 +2528,8 @@ async def search_jobs(
     user_id: str = Depends(require_private_api),
     db: Session = Depends(get_db),
 ) -> SearchRun:
+    from app.services.search_runs import create_search_run
+
     run = create_search_run(db, search_type="general", trigger="manual", owner_user_id=user_id)
     if run is None:
         active = db.scalar(
@@ -2473,6 +2551,8 @@ def latest_search_run(
     user_id: str = Depends(require_private_api),
     db: Session = Depends(get_db),
 ) -> SearchRun:
+    from app.services.search_runs import fail_abandoned_search_runs
+
     if fail_abandoned_search_runs(db, owner_user_id=user_id):
         db.commit()
     run = db.scalar(
@@ -2492,6 +2572,8 @@ def get_search_run(
     user_id: str = Depends(require_private_api),
     db: Session = Depends(get_db),
 ) -> SearchRun:
+    from app.services.search_runs import fail_abandoned_search_runs
+
     if fail_abandoned_search_runs(db, owner_user_id=user_id):
         db.commit()
     run = db.get(SearchRun, run_id)
@@ -2505,6 +2587,8 @@ def analyze_all_jobs(
     user_id: str = Depends(require_private_api),
     db: Session = Depends(get_db),
 ) -> dict[str, int]:
+    from app.jobs.refresh import persist_analysis
+
     expire_past_deadline_jobs(db)
     profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == user_id))
     if not profile:
@@ -2529,10 +2613,13 @@ async def import_job_by_url(
     db: Session = Depends(get_db),
 ) -> JobURLImportResponse:
     """Import a posting for the authenticated candidate, never a supplied user ID."""
+    from app.services.job_url_import import JobExtractionError, extract_job_url, persist_imported_job_for_all_profiles
+    from app.services.safe_job_fetch import JobFetchError, UnsafeJobURL
+
     if payload.force_apply_now:
         _require_santiago_force_apply_access(user_id)
     try:
-        normalized = await extract_job_url(payload.url)
+        normalized = await globals()["extract_job_url"](payload.url)
         result = persist_imported_job_for_all_profiles(
             db, normalized, payload.url, user_id, payload.force_apply_now
         )
@@ -2577,6 +2664,8 @@ async def import_santiago_official_opportunities(
     db: Session = Depends(get_db),
 ) -> dict:
     """Import only the exact, open postings in Santiago's official audit list."""
+    from app.jobs.audit_santiago_opportunities import collect_official_audit_jobs, upsert_verified_audit_jobs
+
     if user_id != settings.effective_primary_user_id:
         raise HTTPException(status_code=403, detail="This opportunity import is available only to Santiago.")
 
@@ -2652,6 +2741,8 @@ def create_manual_job(
     user_id: str = Depends(require_private_api),
     db: Session = Depends(get_db),
 ) -> Job:
+    from app.jobs.refresh import persist_analysis
+
     """Create or enrich a job for the authenticated candidate from supplied details."""
     if payload.force_apply_now:
         _require_santiago_force_apply_access(user_id)
@@ -3003,6 +3094,8 @@ def generated_resume_tex(
 
 @app.post("/api/jobs/{job_id}/analyze", response_model=JobRead)
 def analyze_one_job(job_id: int, user_id: str = Depends(require_private_api), db: Session = Depends(get_db)) -> Job:
+    from app.jobs.refresh import persist_analysis
+
     job = db.scalar(select(Job).where(Job.id == job_id, Job.owner_user_id == user_id).options(joinedload(Job.analysis)))
     profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == user_id))
     if not job or not profile:
@@ -3533,6 +3626,8 @@ async def search_all_target_companies(
     _: str = Depends(require_private_api),
     db: Session = Depends(get_db),
 ) -> TargetSearchRun:
+    from app.jobs.target_search import search_target_companies
+
     return await search_target_companies(db, force=True, trigger="manual")
 
 
@@ -3542,6 +3637,8 @@ async def search_one_target_company(
     _: str = Depends(require_private_api),
     db: Session = Depends(get_db),
 ) -> TargetSearchRun:
+    from app.jobs.target_search import search_target_companies
+
     if not db.get(TargetCompany, company_id):
         raise HTTPException(status_code=404, detail="Target company not found.")
     return await search_target_companies(
@@ -3684,6 +3781,8 @@ def _run_source_refresh_in_worker(owner_user_id: str) -> dict:
     """Run network and synchronous ORM work outside the web server event loop."""
     with SessionLocal() as refresh_db:
         refresh_db.info["owner_user_id"] = owner_user_id
+        from app.jobs.refresh import refresh_all_sources
+
         return asyncio.run(refresh_all_sources(refresh_db))
 
 
@@ -3735,6 +3834,8 @@ def get_stats(
     user_id: str = Depends(require_private_api),
     db: Session = Depends(get_db),
 ) -> StatsRead:
+    from app.services.search_runs import fail_abandoned_search_runs
+
     # Statistics arrive before (or in parallel with) the job list. Reconcile
     # here too so Santiago sees a valid manual action immediately.
     if user_id == settings.effective_primary_user_id:

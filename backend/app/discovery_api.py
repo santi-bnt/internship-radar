@@ -11,7 +11,6 @@ from sqlalchemy.orm import Session
 from app.security.private_api import require_private_api
 from app.models import CompanySource, Job, SearchRun, UserProfile
 from app.schemas.discovery import RawOpportunity, DiscoverySearchQuery, CompanyBoardInput
-from app.services.search_runs import create_search_run
 from app.services.unified_discovery import criteria_for, execute_discovery_search, import_external, search_results
 from app.services.source_catalog import SOURCE_CATALOG
 
@@ -22,6 +21,8 @@ Database = Annotated[Session, Depends(get_db)]
 
 @router.post("/search", status_code=202)
 def search(value: DiscoverySearchQuery, background: BackgroundTasks, owner: Owner, db: Database):
+    from app.services.search_runs import create_search_run
+
     profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == owner))
     if profile is None:
         raise HTTPException(409, "Complete your candidate profile before searching.")

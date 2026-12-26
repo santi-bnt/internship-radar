@@ -7,7 +7,6 @@ from enum import StrEnum
 from typing import Any, Callable, TypeVar
 
 import httpx
-from openai import OpenAI
 from pydantic import BaseModel
 
 from app.core.config import settings
@@ -78,6 +77,8 @@ class ExternalAIProvider(AIProvider):
         if not settings.openai_api_key:
             raise AIProviderError("External AI is not configured.")
         try:
+            from openai import OpenAI
+
             response = OpenAI(
                 api_key=settings.openai_api_key,
                 timeout=settings.openai_timeout_seconds,

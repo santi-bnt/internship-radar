@@ -87,7 +87,9 @@ class Settings(BaseSettings):
     # Kept in one environment setting so every resume surface has the same
     # budget. The Vercel proxy reads RESUME_GENERATION_LIMIT_PER_HOUR too.
     resume_generation_limit_per_hour: int = 30
-    resume_generation_global_concurrency: int = 2
+    # Serialize PDF generation on small (512 MiB) instances by default. Larger
+    # deployments may opt in to parallel renders through the environment.
+    resume_generation_global_concurrency: int = 1
     tectonic_path: str = "tectonic"
     tectonic_timeout_seconds: int = 45
     port: int = 8000

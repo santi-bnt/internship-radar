@@ -1,0 +1,73 @@
+name: Isolated Render Free memory and PostgreSQL soak
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_isolated_postgres:
+        description: Confirm this run may reset only its disposable GitHub Actions PostgreSQL service
+        required: true
+        type: choice
+        options: ["no", "yes"]
+        default: "no"
+      soak_minutes:
+        description: Sustained synthetic API run duration (30 minutes minimum)
+        required: true
+        type: choice
+        options: ["30", "45", "60"]
+        default: "30"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: internship-radar-render-memory-soak
+  cancel-in-progress: false
+
+jobs:
+  isolated-postgres-and-512m-container:
+    if: ${{ inputs.confirm_isolated_postgres == 'yes' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: postgres
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Install backend dependencies
+        run: python -m pip install -r backend/requirements.txt
+      - name: Build the backend image
+        run: docker build -t internship-radar-memory-soak -f backend/Dockerfile backend
+      - name: Run isolated 512 MiB scale and 30 minute soak
+        env:
+          DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/postgres
+          PYTHONPATH: backend
+        run: >-
+          python backend/scripts/render_memory_soak.py
+          --image internship-radar-memory-soak
+          --sizes 1412,5000,10000
+          --soak-minutes "${{ inputs.soak_minutes }}"
+          --report memory-soak-results.json
+      - name: Upload synthetic metrics report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: internship-radar-memory-soak
+          path: memory-soak-results.json
+          if-no-files-found: ignore
+          retention-days: 14

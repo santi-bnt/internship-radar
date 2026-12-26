@@ -2,18 +2,22 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import re
 import threading
 import unicodedata
 from collections import OrderedDict, Counter
 from datetime import datetime, timezone
+from concurrent.futures import Future
+from dataclasses import dataclass
 
-from sqlalchemy import inspect, select, text
+from sqlalchemy import and_, func, inspect, or_, select, text
 from sqlalchemy.orm import Session
 
 from app.models import Job, PublicOpportunity, PublicOpportunityTracking, ResumeProfile, UserProfile
 from app.schemas.opportunities import OpportunityInput
 from app.services import opportunity_dashboard as dashboard
+from app.services.memory_metrics import measure_operation
 from app.services.scoring import analyze_job
 
 OVERLAY_FIELDS = frozenset({
@@ -26,7 +30,106 @@ OVERLAY_FIELDS = frozenset({
 
 _EVALUATION_CACHE: OrderedDict[tuple[str, int, str, str, str], dict] = OrderedDict()
 _EVALUATION_CACHE_LOCK = threading.RLock()
-_EVALUATION_CACHE_LIMIT = 20_000
+_EVALUATION_CACHE_LIMIT = 10_000
+_EVALUATION_INFLIGHT: dict[tuple[str, int, str, str, str], Future] = {}
+_OWNER_EVALUATION_VERSION: OrderedDict[str, tuple[str, str]] = OrderedDict()
+_OWNER_EVALUATION_VERSION_LIMIT = 4_096
+
+
+@dataclass(slots=True)
+class _CatalogProjection:
+    """Only public fields used by projection/scoring; avoids ORM identity-map rows."""
+    id: int
+    company: str
+    title: str
+    description: str
+    location: str
+    country: str
+    category: str
+    official_url: str
+    deadline: object
+    status: str
+    evidence_source: str
+    evidence_url: str
+    evidence_checked_at: object
+    payload_hash: str
+    imported_at: object
+
+
+@dataclass(slots=True)
+class _TrackingProjection:
+    details: dict
+    updated_at: object
+    materialized_job_id: int | None
+
+
+def _catalog_projection_query():
+    return select(
+        PublicOpportunity.id,
+        PublicOpportunity.company,
+        PublicOpportunity.title,
+        PublicOpportunity.description,
+        PublicOpportunity.location,
+        PublicOpportunity.country,
+        PublicOpportunity.category,
+        PublicOpportunity.official_url,
+        PublicOpportunity.deadline,
+        PublicOpportunity.status,
+        PublicOpportunity.evidence_source,
+        PublicOpportunity.evidence_url,
+        PublicOpportunity.evidence_checked_at,
+        PublicOpportunity.payload_hash,
+        PublicOpportunity.imported_at,
+    ).order_by(PublicOpportunity.id)
+
+
+def _catalog_projection(values) -> _CatalogProjection:
+    return _CatalogProjection(*values)
+
+
+def _public_filter_statement(filters: dict[str, str] | None):
+    statement = _catalog_projection_query()
+    selected = filters or {}
+    country = selected.get("country", "")
+    normalized_country = func.lower(func.trim(PublicOpportunity.country))
+    guadalajara_fallback = and_(
+        normalized_country.in_(("", "unknown", "unspecified")),
+        or_(
+            func.lower(PublicOpportunity.location).like("%guadalajara%"),
+            func.lower(PublicOpportunity.location).like("%jalisco%"),
+            func.lower(PublicOpportunity.location).like("%, mexico%"),
+        ),
+    )
+    unknown_without_fallback = and_(
+        normalized_country.in_(("", "unknown", "unspecified")),
+        ~or_(
+            func.lower(PublicOpportunity.location).like("%guadalajara%"),
+            func.lower(PublicOpportunity.location).like("%jalisco%"),
+            func.lower(PublicOpportunity.location).like("%, mexico%"),
+        ),
+    )
+    if country == "Mexico":
+        statement = statement.where(or_(normalized_country.in_(("mexico", "méxico", "mx")), guadalajara_fallback))
+    elif country == "United States":
+        statement = statement.where(normalized_country.in_(("united states", "united states of america", "usa", "us", "u.s.", "u.s.a.")))
+    elif country == "Canada":
+        statement = statement.where(normalized_country.in_(("canada", "ca")))
+    elif country == "Europe":
+        statement = statement.where(normalized_country.in_(tuple(sorted(_EUROPE_COUNTRIES))))
+    elif country == "Other":
+        known_groups = (
+            "mexico", "méxico", "mx", "united states", "united states of america", "usa", "us", "u.s.", "u.s.a.",
+            "canada", "ca", *sorted(_EUROPE_COUNTRIES),
+        )
+        statement = statement.where(~normalized_country.in_(known_groups), ~guadalajara_fallback)
+    category = selected.get("program_type", "")
+    if category == "Research Internship":
+        statement = statement.where(func.lower(PublicOpportunity.category) == "research")
+    elif category == "Industry Internship":
+        statement = statement.where(func.lower(PublicOpportunity.category).not_in(("research", "ai_fellowship")))
+    elif category == "Fellowship":
+        statement = statement.where(func.lower(PublicOpportunity.category) == "ai_fellowship")
+    return statement
 
 
 def _timestamp(value) -> str:
@@ -35,17 +138,45 @@ def _timestamp(value) -> str:
 
 def _cached_profile_evaluation(owner: str, row: PublicOpportunity, profile: UserProfile | None, resume: ResumeProfile | None) -> dict:
     key = (owner, row.id, row.payload_hash, _timestamp(getattr(profile, "updated_at", None)), _timestamp(getattr(resume, "updated_at", None)))
+    version = (key[3], key[4])
     with _EVALUATION_CACHE_LOCK:
+        previous_version = _OWNER_EVALUATION_VERSION.get(owner)
+        if previous_version is not None and previous_version != version:
+            for stale_key in [cached_key for cached_key in _EVALUATION_CACHE if cached_key[0] == owner]:
+                _EVALUATION_CACHE.pop(stale_key, None)
+        _OWNER_EVALUATION_VERSION[owner] = version
+        _OWNER_EVALUATION_VERSION.move_to_end(owner)
+        while len(_OWNER_EVALUATION_VERSION) > _OWNER_EVALUATION_VERSION_LIMIT:
+            _OWNER_EVALUATION_VERSION.popitem(last=False)
         cached = _EVALUATION_CACHE.get(key)
         if cached is not None:
             _EVALUATION_CACHE.move_to_end(key)
             return cached
+        pending = _EVALUATION_INFLIGHT.get(key)
+        if pending is None:
+            pending = Future()
+            _EVALUATION_INFLIGHT[key] = pending
+            calculate = True
+        else:
+            calculate = False
+    if not calculate:
+        return pending.result()
+
+    try:
         evaluation = _profile_evaluation(row, profile, resume)
+    except BaseException as exc:
+        with _EVALUATION_CACHE_LOCK:
+            _EVALUATION_INFLIGHT.pop(key, None)
+            pending.set_exception(exc)
+        raise
+    with _EVALUATION_CACHE_LOCK:
         _EVALUATION_CACHE[key] = evaluation
         _EVALUATION_CACHE.move_to_end(key)
+        _EVALUATION_INFLIGHT.pop(key, None)
         while len(_EVALUATION_CACHE) > _EVALUATION_CACHE_LIMIT:
             _EVALUATION_CACHE.popitem(last=False)
-        return evaluation
+        pending.set_result(evaluation)
+    return evaluation
 
 
 def validate_tracking_schema(engine) -> dict[str, int | bool]:
@@ -191,20 +322,28 @@ def _as_dashboard_row(row: PublicOpportunity, record: PublicOpportunityTracking 
     return value
 
 
-def _project_for_owner(db: Session, owner: str, existing_jobs: list[dict]) -> tuple[list[dict], list[PublicOpportunity]]:
+def _project_for_owner(db: Session, owner: str, existing_jobs: list[dict], filters: dict[str, str] | None = None) -> tuple[list[dict], list[_CatalogProjection]]:
     profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == owner))
     resume = db.scalar(select(ResumeProfile).where(ResumeProfile.user_id == owner))
-    records = db.scalars(select(PublicOpportunityTracking).where(PublicOpportunityTracking.owner_user_id == owner)).all()
-    by_public_id = {record.public_opportunity_id: record for record in records}
+    records = db.execute(select(
+        PublicOpportunityTracking.public_opportunity_id,
+        PublicOpportunityTracking.details,
+        PublicOpportunityTracking.updated_at,
+        PublicOpportunityTracking.materialized_job_id,
+    ).where(PublicOpportunityTracking.owner_user_id == owner))
+    by_public_id = {
+        public_id: _TrackingProjection(details or {}, updated_at, materialized_job_id)
+        for public_id, details, updated_at, materialized_job_id in records
+    }
     private_urls = {
         dashboard.canonical_url(str(item.get("official_url") or ""))
         for item in existing_jobs
         if item.get("official_url")
     }
-    rows = db.scalars(select(PublicOpportunity).order_by(PublicOpportunity.id)).all()
     shared = []
     visible_rows = []
-    for row in rows:
+    for row_values in db.execute(_public_filter_statement(filters)).yield_per(256):
+        row = _catalog_projection(row_values)
         if dashboard.canonical_url(row.official_url) in private_urls:
             continue
         visible_rows.append(row)
@@ -246,53 +385,114 @@ _EUROPE_COUNTRIES = {
 
 
 def summary_for_owner(db: Session, owner: str, existing_jobs: list[dict] | None = None) -> dict:
-    """Return bounded dashboard aggregates from the same owner-scoped projection as Opportunities."""
+    """Build dashboard aggregates without materializing a second full public projection."""
     private = existing_jobs if existing_jobs is not None else dashboard.list_opportunities(db, owner)
-    items, public_rows = _project_for_owner(db, owner, private)
-    countries: Counter[str] = Counter()
-    categories: Counter[str] = Counter()
-    guadalajara_zmg = 0
-    for item in items:
-        country = _country_group(str(item.get("country") or ""), str(item.get("location") or ""))
-        countries[country] += 1
-        program_type = str(item.get("program_type") or "").casefold()
-        category = "Research" if "research" in program_type else "Industry" if program_type else "Other"
-        categories[category] += 1
-        if country == "Mexico" and _GUADALAJARA_METRO.search(f"{item.get('city', '')} {item.get('location', '')}"):
-            guadalajara_zmg += 1
-    verified_open = sum(
-        1 for row in public_rows
-        if (row.status or "").casefold() in {"open", "active"} and row.evidence_checked_at is not None and bool(row.evidence_source)
-    )
-    unknown_status = sum(
-        1 for row in public_rows
-        if (row.status or "unknown").casefold() not in {"open", "active", "closed", "expired"}
-        or row.evidence_checked_at is None
-        or not row.evidence_source
-    )
-    ordered = sorted(items, key=lambda item: (item.get("fit_score") if item.get("fit_score") is not None else -1, str(item.get("program") or "")), reverse=True)
-    recent = sorted(items, key=lambda item: str(item.get("created_at") or ""), reverse=True)
-    display = lambda item: {
-        "id": item["id"], "program": item.get("program", ""), "organization": item.get("organization", ""),
-        "country": item.get("country", "Unknown"), "city": item.get("city", "Unknown"),
-        "program_type": item.get("program_type", "Unknown"), "status": item.get("status", "Unknown"),
-        "fit_score": item.get("fit_score"),
-        "eligibility_status": (item.get("profile_evaluation") or {}).get("eligibility_status", "UNKNOWN"),
-        "official_url": item.get("official_url", ""),
-    }
-    return {
-        "total_unique": len(items),
-        "private_unique": len(private),
-        "shared_unique": max(0, len(items) - len(private)),
-        "by_country": dict(countries),
-        "by_category": dict(categories),
-        "guadalajara_zmg": guadalajara_zmg,
-        "public_verified_open": verified_open,
-        "public_unknown_status_or_evidence": unknown_status,
-        "favorites": sum(bool(item.get("favorite")) for item in items),
-        "best_matches": [display(item) for item in ordered[:6]],
-        "recent": [display(item) for item in recent[:6]],
-    }
+    with measure_operation("dashboard_catalog_summary") as measurement:
+        profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == owner))
+        resume = db.scalar(select(ResumeProfile).where(ResumeProfile.user_id == owner))
+        tracked = {
+            public_id: details or {}
+            for public_id, details in db.execute(
+                select(PublicOpportunityTracking.public_opportunity_id, PublicOpportunityTracking.details)
+                .where(PublicOpportunityTracking.owner_user_id == owner)
+            )
+        }
+        private_urls = {
+            dashboard.canonical_url(str(item.get("official_url") or ""))
+            for item in private if item.get("official_url")
+        }
+        countries: Counter[str] = Counter()
+        categories: Counter[str] = Counter()
+        zmg = verified_open = unknown_status = shared_count = 0
+        favorite_count = sum(bool(item.get("favorite")) for item in private)
+        public_best: list[tuple[int, str, int, dict]] = []
+        public_recent: list[tuple[str, int, dict]] = []
+        private_best = sorted(
+            private,
+            key=lambda item: (item.get("fit_score") if item.get("fit_score") is not None else -1, str(item.get("program") or "")),
+            reverse=True,
+        )[:6]
+        private_recent = sorted(private, key=lambda item: str(item.get("created_at") or ""), reverse=True)[:6]
+        for row_values in db.execute(_catalog_projection_query()).yield_per(256):
+            row = _catalog_projection(row_values)
+            if dashboard.canonical_url(row.official_url) in private_urls:
+                continue
+            shared_count += 1
+            record_details = tracked.get(row.id, {})
+            country = row.country or "Unknown"
+            if country == "Unknown" and re.search(r"(?i)(guadalajara|jalisco|,\s*mexico\b)", row.location or ""):
+                country = "Mexico"
+            country_group = _country_group(country, row.location or "")
+            countries[country_group] += 1
+            program_type = "Research Internship" if row.category == "research" else "Fellowship" if row.category == "ai_fellowship" else "Industry Internship"
+            categories["Research" if "research" in program_type.casefold() else "Industry"] += 1
+            city = _city(row.location or "", country)
+            if country_group == "Mexico" and _GUADALAJARA_METRO.search(f"{city} {row.location or ''}"):
+                zmg += 1
+            status = {"open": "Open", "closed": "Closed", "active": "Open", "expired": "Closed"}.get((row.status or "unknown").casefold(), "Unknown")
+            if (row.status or "").casefold() in {"open", "active"} and row.evidence_checked_at is not None and bool(row.evidence_source):
+                verified_open += 1
+            if (row.status or "unknown").casefold() not in {"open", "active", "closed", "expired"} or row.evidence_checked_at is None or not row.evidence_source:
+                unknown_status += 1
+            favorite_count += bool(record_details.get("favorite"))
+            evaluation = _cached_profile_evaluation(owner, row, profile, resume)
+            item = {
+                "id": -row.id,
+                "program": row.title,
+                "organization": row.company,
+                "country": country,
+                "city": city,
+                "program_type": program_type,
+                "status": status,
+                "fit_score": evaluation["score"],
+                "eligibility_status": evaluation["eligibility_status"],
+                "official_url": row.official_url,
+                "created_at": _timestamp(row.imported_at),
+            }
+            score_key = evaluation["score"] if evaluation["score"] is not None else -1
+            heapq.heappush(public_best, (score_key, row.title, -row.id, item))
+            if len(public_best) > 6:
+                heapq.heappop(public_best)
+            heapq.heappush(public_recent, (_timestamp(row.imported_at), -row.id, item))
+            if len(public_recent) > 6:
+                heapq.heappop(public_recent)
+
+        for item in private:
+            country_group = _country_group(str(item.get("country") or ""), str(item.get("location") or ""))
+            countries[country_group] += 1
+            program_type = str(item.get("program_type") or "").casefold()
+            categories["Research" if "research" in program_type else "Industry" if program_type else "Other"] += 1
+            if country_group == "Mexico" and _GUADALAJARA_METRO.search(f"{item.get('city', '')} {item.get('location', '')}"):
+                zmg += 1
+
+        def display(item: dict) -> dict:
+            return {
+                "id": item["id"], "program": item.get("program", ""), "organization": item.get("organization", ""),
+                "country": item.get("country", "Unknown"), "city": item.get("city", "Unknown"),
+                "program_type": item.get("program_type", "Unknown"), "status": item.get("status", "Unknown"),
+                "fit_score": item.get("fit_score"),
+                "eligibility_status": item.get("eligibility_status") or (item.get("profile_evaluation") or {}).get("eligibility_status", "UNKNOWN"),
+                "official_url": item.get("official_url", ""),
+            }
+
+        best_candidates = [*private_best, *(entry[3] for entry in public_best)]
+        best = sorted(best_candidates, key=lambda item: (item.get("fit_score") if item.get("fit_score") is not None else -1, str(item.get("program") or "")), reverse=True)[:6]
+        recent_candidates = [*private_recent, *(entry[2] for entry in public_recent)]
+        recent = sorted(recent_candidates, key=lambda item: str(item.get("created_at") or ""), reverse=True)[:6]
+        measurement.records_processed = shared_count
+        return {
+            "total_unique": len(private) + shared_count,
+            "private_unique": len(private),
+            "shared_unique": shared_count,
+            "by_country": dict(countries),
+            "by_category": dict(categories),
+            "guadalajara_zmg": zmg,
+            "public_verified_open": verified_open,
+            "public_unknown_status_or_evidence": unknown_status,
+            "favorites": favorite_count,
+            "best_matches": [display(item) for item in best],
+            "recent": [display(item) for item in recent],
+        }
 
 
 def page_for_owner(
@@ -307,7 +507,13 @@ def page_for_owner(
     page_size: int = 24,
 ) -> dict:
     """Filter one owner projection and return only the requested page."""
-    items = list_for_owner(db, owner, existing_jobs if existing_jobs is not None else dashboard.list_opportunities(db, owner))
+    selected = filters or {}
+    items = _project_for_owner(
+        db,
+        owner,
+        existing_jobs if existing_jobs is not None else dashboard.list_opportunities(db, owner),
+        selected,
+    )[0]
     normalize = lambda value: "".join(
         character for character in unicodedata.normalize("NFD", str(value or ""))
         if unicodedata.category(character) != "Mn"

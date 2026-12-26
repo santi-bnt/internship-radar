@@ -4,8 +4,11 @@ from copy import deepcopy
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 
 from app.main import app
+from app.db.session import SessionLocal
+from app.models import ResumeProfile
 from app.services.kospie import (
     DEFAULT_INTERESTS,
     DEFAULT_UNIVERSITIES,
@@ -519,3 +522,25 @@ def test_kospie_api_creates_immutable_versions(monkeypatch):
         history = client.get("/api/kospie/resumes").json()
         assert history[0]["version"] == history[1]["version"] + 1
         assert history[1]["tailored_content_json"] == first_payload
+
+
+def test_kospie_analyze_returns_specific_422_for_incomplete_resume_profile():
+    owner = "internship-radar-primary"
+    with TestClient(app, headers=security_headers()) as client:
+        with SessionLocal() as db:
+            resume = db.scalar(select(ResumeProfile).where(ResumeProfile.user_id == owner))
+            assert resume is not None
+            previous_education = resume.education_json
+            resume.education_json = []
+            db.commit()
+        try:
+            response = client.post("/api/kospie/analyze")
+        finally:
+            with SessionLocal() as db:
+                resume = db.scalar(select(ResumeProfile).where(ResumeProfile.user_id == owner))
+                if resume is not None:
+                    resume.education_json = previous_education
+                    db.commit()
+
+    assert response.status_code == 422
+    assert response.json()["detail"] == "Complete Resume Profile before KOSPIE analysis."

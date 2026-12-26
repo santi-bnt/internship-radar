@@ -35,6 +35,13 @@ import {
   isRetriableStartupError,
   startupRetryDelayMs,
 } from "@/lib/startup";
+import {
+  dashboardCacheKey,
+  dashboardOwnerId,
+  InFlightRequestKeys,
+  isJobPageResponse,
+  isStatsResponse,
+} from "@/lib/dashboard-contract";
 import { readRouteData, writeRouteData } from "@/lib/route-data-cache";
 import type {
   JobPage,
@@ -79,8 +86,11 @@ type DashboardData = {
   activeSearchRun: SearchRun | null;
 };
 
-function dashboardCacheKey(searchRunId: number | null, filters: CurrentResultFilters): string {
-  return `dashboard:${dashboardResultsPath(searchRunId, filters)}`;
+class DashboardContractError extends Error {
+  constructor() {
+    super("The backend returned a dashboard response that this frontend version cannot read. Reload after the services finish updating.");
+    this.name = "DashboardContractError";
+  }
 }
 
 export default function DashboardPage() {
@@ -98,10 +108,34 @@ export default function DashboardPage() {
   const [startupAttempts, setStartupAttempts] = useState(0);
   const [startupRetryMs, setStartupRetryMs] = useState(BACKEND_STARTUP_RETRY_DELAY_MS);
   const [startupErrorStatus, setStartupErrorStatus] = useState<number | null>(null);
+  const [ownerScope, setOwnerScope] = useState<string | null>(null);
+  const [ownerScopeReady, setOwnerScopeReady] = useState(false);
+  const [hasValidDashboardData, setHasValidDashboardData] = useState(false);
   const startupStartedAt = useRef(Date.now());
   const initialLoadPending = useRef(true);
   const latestLoad = useRef(0);
   const lastFocusRefresh = useRef(0);
+  const inFlightLoads = useRef(new InFlightRequestKeys());
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/auth/session", { cache: "no-store", credentials: "same-origin" })
+      .then(async (response) => {
+        if (!response.ok) throw new Error("session unavailable");
+        return response.json() as Promise<unknown>;
+      })
+      .then((session) => {
+        if (cancelled) return;
+        setOwnerScope(dashboardOwnerId(session));
+        setOwnerScopeReady(true);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setOwnerScope(null);
+        setOwnerScopeReady(true);
+      });
+    return () => { cancelled = true; };
+  }, []);
 
   useEffect(() => {
     api<Profile>("/api/profile")
@@ -114,17 +148,6 @@ export default function DashboardPage() {
       const state = readDashboardResultsState(window.location.search);
       setActiveSearchRunId(state.searchRunId);
       setResultFilters(state.filters);
-      const cached = readRouteData<DashboardData>(dashboardCacheKey(state.searchRunId, state.filters));
-      if (cached) {
-        setStats(cached.stats);
-        setJobs(cached.jobs);
-        setPriorityJobs(cached.priorityJobs);
-        setActiveSearchRun(cached.activeSearchRun);
-        // A revalidation still starts below, but returning from a detail page
-        // no longer replaces the dashboard with a loading screen first.
-        setLoading(false);
-        setStartupState("ready");
-      }
     };
     syncFromUrl();
     window.addEventListener("popstate", syncFromUrl);
@@ -148,17 +171,26 @@ export default function DashboardPage() {
   }, [activeSearchRunId, resultFilters]);
 
   const load = useCallback(async () => {
-    if (activeSearchRunId === undefined) return;
+    if (activeSearchRunId === undefined || !ownerScopeReady) return;
+    const cacheKey = dashboardCacheKey(ownerScope, dashboardResultsPath(activeSearchRunId, resultFilters));
+    const requestSignature = cacheKey ?? `uncached:${dashboardResultsPath(activeSearchRunId, resultFilters)}`;
+    if (!inFlightLoads.current.start(requestSignature)) return;
     const requestId = ++latestLoad.current;
     const initialLoad = initialLoadPending.current;
-    const cacheKey = dashboardCacheKey(activeSearchRunId, resultFilters);
-    const cached = readRouteData<DashboardData>(cacheKey);
+    const cacheCandidate = cacheKey ? readRouteData<DashboardData>(cacheKey) : null;
+    const cached = cacheCandidate
+      && isStatsResponse(cacheCandidate.stats)
+      && isJobPageResponse(cacheCandidate.jobs)
+      && isJobPageResponse(cacheCandidate.priorityJobs)
+      ? cacheCandidate
+      : null;
     if (initialLoad) setStartupAttempts((attempts) => attempts + 1);
     if (cached) {
       setStats(cached.stats);
       setJobs(cached.jobs);
       setPriorityJobs(cached.priorityJobs);
       setActiveSearchRun(cached.activeSearchRun);
+      setHasValidDashboardData(true);
     } else {
       // Never show the previous query's priority cards under a new filter.
       setPriorityJobs(emptyJobs(10));
@@ -180,16 +212,22 @@ export default function DashboardPage() {
         ? await api<SearchRun>(`/api/search-runs/${activeSearchRunId}`)
         : null;
       if (requestId !== latestLoad.current) return;
+      if (!isStatsResponse(statsData) || !isJobPageResponse(jobsData) || !isJobPageResponse(priorityData)) {
+        throw new DashboardContractError();
+      }
       setStats(statsData);
       setJobs(jobsData);
       setPriorityJobs(priorityData);
       setActiveSearchRun(runData);
-      writeRouteData(cacheKey, {
-        stats: statsData,
-        jobs: jobsData,
-        priorityJobs: priorityData,
-        activeSearchRun: runData,
-      });
+      setHasValidDashboardData(true);
+      if (cacheKey) {
+        writeRouteData(cacheKey, {
+          stats: statsData,
+          jobs: jobsData,
+          priorityJobs: priorityData,
+          activeSearchRun: runData,
+        });
+      }
       if (initialLoad) {
         setStartupElapsedMs(Date.now() - startupStartedAt.current);
         setStartupState("ready");
@@ -216,19 +254,23 @@ export default function DashboardPage() {
       if (!cached) {
         setJobs(emptyJobs(50));
         setPriorityJobs(emptyJobs(6));
+        setHasValidDashboardData(false);
       }
-      setMessage(error instanceof Error ? error.message : "Could not reach the API.");
+      setMessage(errorStatus === 401
+        ? "Your session expired. Sign in again to load your dashboard."
+        : error instanceof Error ? error.message : "Could not reach the API.");
     } finally {
+      inFlightLoads.current.finish(requestSignature);
       if (requestId === latestLoad.current && !initialLoadPending.current) setLoading(false);
     }
-  }, [activeSearchRunId, resultFilters]);
+  }, [activeSearchRunId, ownerScope, ownerScopeReady, resultFilters]);
 
   useEffect(() => {
-    if (activeSearchRunId === undefined) return;
+    if (activeSearchRunId === undefined || !ownerScopeReady) return;
     const delay = resultFilters.q ? 220 : 0;
     const timer = window.setTimeout(() => void load(), delay);
     return () => window.clearTimeout(timer);
-  }, [activeSearchRunId, load, resultFilters.q]);
+  }, [activeSearchRunId, load, ownerScopeReady, resultFilters.q]);
 
   useEffect(() => {
     const refreshWhenVisible = () => {
@@ -244,7 +286,7 @@ export default function DashboardPage() {
       window.removeEventListener("focus", refreshWhenVisible);
       document.removeEventListener("visibilitychange", refreshWhenVisible);
     };
-  }, [load]);
+  }, [load, ownerScopeReady]);
 
   useEffect(() => {
     if (startupState !== "retrying" || !initialLoadPending.current) return;
@@ -271,8 +313,8 @@ export default function DashboardPage() {
     { label: "Needs verification", value: stats.needs_verification, icon: Radar, tone: "violet" },
     { label: "Not eligible", value: stats.not_eligible, icon: CircleSlash2, tone: "red" },
   ];
-  const catalog = stats.opportunity_catalog;
-  const catalogNumber = (value: number | undefined) => loading ? "—" : (value ?? 0).toLocaleString();
+  const catalog = hasValidDashboardData ? stats.opportunity_catalog : null;
+  const catalogNumber = (value: number | undefined) => loading || !hasValidDashboardData ? "—" : (value ?? 0).toLocaleString();
   const summaryLink = (item: OpportunitySummaryItem) => item.id < 0 ? `/opportunities/${item.id}` : `/jobs/${item.id}`;
 
   return (
@@ -318,7 +360,7 @@ export default function DashboardPage() {
         {cards.map(({ label, value, icon: Icon, tone }) => (
           <div className="stat-card" key={label}>
             <span className={`stat-icon ${tone}`}><Icon size={18} /></span>
-            <div><strong>{loading ? "—" : value}</strong><span>{label}</span></div>
+            <div><strong>{loading || !hasValidDashboardData ? "—" : value}</strong><span>{label}</span></div>
           </div>
         ))}
       </section>
@@ -329,21 +371,21 @@ export default function DashboardPage() {
           <Link className="button secondary" href="/opportunities">Browse all opportunities</Link>
         </div>
         <div className="catalog-metrics">
-          <div><strong>{catalogNumber(catalog.total_unique)}</strong><span>Unique opportunities</span></div>
-          <div><strong>{catalogNumber(catalog.by_country.Mexico)}</strong><span>Mexico</span></div>
-          <div><strong>{catalogNumber(catalog.guadalajara_zmg)}</strong><span>Guadalajara ZMG</span></div>
-          <div><strong>{catalogNumber(catalog.by_country["United States"])}</strong><span>United States</span></div>
-          <div><strong>{catalogNumber(catalog.by_country.Canada)}</strong><span>Canada</span></div>
-          <div><strong>{catalogNumber(catalog.by_category.Industry)}</strong><span>Industry</span></div>
-          <div><strong>{catalogNumber(catalog.by_category.Research)}</strong><span>Research</span></div>
-          <div><strong>{catalogNumber(catalog.public_verified_open)}</strong><span>Verified open</span></div>
-          <div><strong>{catalogNumber(catalog.public_unknown_status_or_evidence)}</strong><span>Pending verification</span></div>
-          <div><strong>{catalogNumber(catalog.favorites)}</strong><span>Your favorites</span></div>
+          <div><strong>{catalogNumber(catalog?.total_unique)}</strong><span>Unique opportunities</span></div>
+          <div><strong>{catalogNumber(catalog?.by_country.Mexico)}</strong><span>Mexico</span></div>
+          <div><strong>{catalogNumber(catalog?.guadalajara_zmg)}</strong><span>Guadalajara ZMG</span></div>
+          <div><strong>{catalogNumber(catalog?.by_country["United States"])}</strong><span>United States</span></div>
+          <div><strong>{catalogNumber(catalog?.by_country.Canada)}</strong><span>Canada</span></div>
+          <div><strong>{catalogNumber(catalog?.by_category.Industry)}</strong><span>Industry</span></div>
+          <div><strong>{catalogNumber(catalog?.by_category.Research)}</strong><span>Research</span></div>
+          <div><strong>{catalogNumber(catalog?.public_verified_open)}</strong><span>Verified open</span></div>
+          <div><strong>{catalogNumber(catalog?.public_unknown_status_or_evidence)}</strong><span>Pending verification</span></div>
+          <div><strong>{catalogNumber(catalog?.favorites)}</strong><span>Your favorites</span></div>
           <div><strong>{catalogNumber(stats.applications)}</strong><span>Your applications</span></div>
         </div>
         <div className="catalog-highlights">
-          <div><h3>Best profile matches</h3>{catalog.best_matches.length ? catalog.best_matches.map((item) => <Link key={`${item.id}:${item.official_url}`} href={summaryLink(item)}><strong>{item.program}</strong><span>{item.organization} · {item.country} · {item.fit_score === null ? "Review profile" : `${item.fit_score}/100`} · {item.eligibility_status}</span></Link>) : <p className="muted">No opportunities are available yet.</p>}</div>
-          <div><h3>Recently added</h3>{catalog.recent.length ? catalog.recent.map((item) => <Link key={`${item.id}:${item.official_url}`} href={summaryLink(item)}><strong>{item.program}</strong><span>{item.organization} · {item.country} · {item.status}</span></Link>) : <p className="muted">No recent opportunities.</p>}</div>
+          <div><h3>Best profile matches</h3>{catalog?.best_matches.length ? catalog.best_matches.map((item) => <Link key={`${item.id}:${item.official_url}`} href={summaryLink(item)}><strong>{item.program}</strong><span>{item.organization} · {item.country} · {item.fit_score === null ? "Review profile" : `${item.fit_score}/100`} · {item.eligibility_status}</span></Link>) : <p className="muted">{hasValidDashboardData ? "No opportunities are available yet." : "Opportunity summary unavailable; the API response needs attention."}</p>}</div>
+          <div><h3>Recently added</h3>{catalog?.recent.length ? catalog.recent.map((item) => <Link key={`${item.id}:${item.official_url}`} href={summaryLink(item)}><strong>{item.program}</strong><span>{item.organization} · {item.country} · {item.status}</span></Link>) : <p className="muted">{hasValidDashboardData ? "No recent opportunities." : "Waiting for a valid dashboard response."}</p>}</div>
         </div>
         <p className="muted">Unknown posting status is shown as pending and is excluded from verified open counts.</p>
       </section>
@@ -390,7 +432,7 @@ export default function DashboardPage() {
 
       <section className="dashboard-strip">
         <div><CalendarClock size={18} /><span>Last source update</span><strong>{formatDate(stats.last_update)}</strong>{stats.latest_search_errors && <small>{stats.latest_search_errors}</small>}</div>
-        <div><BriefcaseBusiness size={18} /><span>{activeSearchRun ? "Search results" : "Total tracked"}</span><strong>{activeSearchRun ? activeSearchRun.result_count : stats.total_jobs} jobs</strong></div>
+        <div><BriefcaseBusiness size={18} /><span>{activeSearchRun ? "Search results" : "Total tracked"}</span><strong>{!hasValidDashboardData ? "—" : activeSearchRun ? activeSearchRun.result_count : stats.total_jobs} jobs</strong></div>
         <Link href="/applications" className="button secondary"><Send size={16} /> Open application tracker</Link>
       </section>
 
