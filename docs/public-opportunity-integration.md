@@ -29,8 +29,28 @@ Unknown posting status or missing verification evidence remains `Unknown`. Dashb
 
 ## Validation and limits
 
-Automated backend tests cover the full 1,412-row fixture, the 44 Mexico rows, 22 Guadalajara search matches, 356 United States rows, 291 Canada rows, API pagination, summary consistency, profile-specific scoring, unknown verification status, user-isolated favorites/applications, idempotent materialization, and bounded SQL query counts. Frontend tests cover country normalization; lint, typecheck and production build are also run for the PR.
+Automated backend tests cover the full 1,412-row fixture, the 44 Mexico rows, 22 Guadalajara search matches, 356 United States rows, 291 Canada rows, API pagination, summary consistency, profile-specific scoring, unknown verification status, user-isolated favorites/applications, idempotent materialization, and bounded SQL query counts. A synthetic cache regression also runs at 1,412, 5,000 and 10,000 rows and checks that a summary followed by a filtered page does not score rows again. Frontend tests cover country normalization; lint, typecheck and production build are also run for the PR.
 
-The page endpoint currently bounds response size but builds the owner projection in application memory because per-user scoring and deduplication span both the shared catalog and legacy jobs. Cached scoring avoids recalculating unchanged rows. This is suitable for the reviewed 1,412-row catalog; if the catalog grows substantially, move canonical URL filtering and non-personal criteria into SQL and consider persisted, versioned scoring without changing the shared/private ownership model.
+### Measured local performance
+
+Measurements were collected on 2026-12-26 with synthetic rows in an in-memory SQLite test database and one synthetic authenticated profile. “Cold summary” includes projecting and scoring the whole catalog. “Warm page” is a Mexico-filtered 24-item page immediately after the summary, in the same process. RSS is the measured working-set increase from just before projection; the peak column is the new process high-water increase during projection. These are local measurements, not production Render timings.
+
+| Rows | Cold summary | Warm filtered page | Current RSS increase | Peak RSS increase |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,412 | 3.269 s | 0.047 s | 8.40 MiB | 8.40 MiB |
+| 5,000 | 11.568 s | 0.198 s | 22.25 MiB | 25.39 MiB |
+| 10,000 | 23.226 s | 0.457 s | 36.94 MiB | 49.05 MiB |
+
+The 20,000-entry bounded process cache is keyed by owner, catalog payload hash and profile/resume update timestamps. The earlier 2,048-entry cap caused LRU churn above that size and repeated full scoring; the regression test now catches that case. The response is paginated, but cold scoring still scales linearly. Ten thousand rows took 23.226 seconds locally and reached a 49.05 MiB process peak increase, so that size is not yet an acceptable production target on a sleeping free web service without a persistent/versioned scoring strategy. The current 1,412-row catalog stayed below 3.3 seconds on this machine.
+
+### Existing automation audit and activation gate
+
+The repository workflow already defines `high_priority` every six hours, plus daily `general` and `verification` schedules. It has a 10-minute job timeout, a shared non-cancelling concurrency group, and sets both internal Render scheduler flags to false. Scheduled runs require both repository variables `ENABLE_PUBLIC_AUTOMATION=true` and `PUBLIC_AUTOMATION_VALIDATED=catalog-42-live-verified`. A read-only GitHub Actions metadata check found no repository Actions variables; the schedule gate is therefore closed. The only Actions secret currently listed is `DATABASE_URL`.
+
+The public automation job also reads `AUTOMATION_USER_ID` and `PRIMARY_USER_ID` from Actions secrets; neither is currently listed. The separate legacy manual job references `RESUME_EMAIL`, `NOTIFICATION_EMAIL`, `SMTP_USERNAME`, `SMTP_PASSWORD` and `SMTP_FROM_EMAIL`, none of which are currently listed. Those legacy secrets are not needed by the four public tasks (`high_priority`, `general`, `verification`, `catalog_sync`). Secret values were not read or displayed.
+
+After production is separately validated, configure the two missing public-task secrets in **Repository → Settings → Secrets and variables → Actions → Secrets**. Use the existing automation service identity for `AUTOMATION_USER_ID` and the established owner identity for `PRIMARY_USER_ID`; do not put profile or Neon credentials in variables. Confirm `DATABASE_URL` still points to the validated Neon branch. Only then add the two repository variables under **Variables** with the exact gate values above. To run a public task manually, use **Actions → Public opportunity automation → Run workflow**, select one of the four public tasks and set `confirm_write` to `yes`. No cron gate or secret was changed as part of this PR.
+
+With six scheduled task slots per day and a 10-minute timeout each, the theoretical ceiling is 60 runner minutes/day (about 1,800 per 30 days). GitHub Free currently lists 2,000 included standard-runner minutes/month for private repositories, so that worst-case schedule leaves only about 200 minutes for CI and other workflows. Actual task durations must be monitored in Actions. Neon Free currently includes 100 CU-hours, 1 GB storage and 5 GB public transfer per project/month; scheduled activity also wakes the database, so monitor Neon usage before opening the cron gate. Render Free services spin down when idle and share 750 instance hours per workspace/month; this keeps the app remotely accessible but does not provide an always-awake backend. See [GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions), [Neon plans](https://neon.com/docs/introduction/plans) and [Render free services](https://render.com/docs/free) for current limits.
 
 This change contains no migration, catalog import, scheduler activation, production write, or deployment. Production behavior must be confirmed after the PR is reviewed and separately authorized for release.
