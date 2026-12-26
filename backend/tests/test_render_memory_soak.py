@@ -227,6 +227,36 @@ def test_synthetic_resume_studio_fixture_has_two_generatable_projects():
     assert sum(project["selected"] for project in analysis["projects"]) >= 2
 
 
+def test_synthetic_best_resume_passes_strict_validation_and_pdf_pipeline(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.services.best_resume import (
+        best_resume_profile_snapshot,
+        build_best_resume_job,
+        build_best_resume_plan,
+    )
+    from app.services.resume_generation import generate_resume
+
+    _candidate, resume = soak.synthetic_profile(
+        soak.OWNER_A, skills=["Python", "C++", "Robotics", "Control Systems"]
+    )
+    resume.projects_json = soak.synthetic_resume_studio_projects()
+    profile = SimpleNamespace(**best_resume_profile_snapshot(resume))
+    plan = build_best_resume_plan(profile, soak.OWNER_A)
+    monkeypatch.setattr(
+        "app.services.resume_generation._compile_latex_artifact",
+        lambda _source: (b"%PDF-1.4 synthetic", 1, 90.0),
+    )
+
+    content, _latex, pdf = generate_resume(
+        build_best_resume_job(profile, soak.OWNER_A, plan), profile, 987654
+    )
+
+    assert pdf.startswith(b"%PDF")
+    assert len(content.projects) == 2
+    assert "documented" not in content.summary.lower()
+
+
 def test_synthetic_kospie_profile_satisfies_existing_validation_and_rejects_missing_location():
     from types import SimpleNamespace
 

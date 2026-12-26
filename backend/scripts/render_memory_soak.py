@@ -726,8 +726,20 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
                 if history.status_code != 200 or not history.json():
                     raise RuntimeError("Synthetic Best Resume generation history is unavailable.")
                 best_version = history.json()[0]
+            report["best_resume_generation"] = {"status": best_version.get("status")}
             if best_version.get("status") != "compiled" or not best_version.get("pdf_url"):
-                raise RuntimeError("Synthetic Best Resume did not finish PDF generation.")
+                generation_error = best_version.get("generation_error")
+                details = ""
+                if generation_error:
+                    sanitized_error = safe_error(
+                        RuntimeError(str(generation_error))
+                    )
+                    report["best_resume_generation"]["error"] = sanitized_error
+                    details = f"; {sanitized_error['message']}"
+                persist_report(report)
+                raise RuntimeError(
+                    f"Synthetic Best Resume generation ended with {best_version.get('status') or 'unknown'}{details}."
+                )
             best_pdf, _ = request(client, best_version["pdf_url"], identity_headers(EMAIL_A, OWNER_A), report=report)
             if best_pdf.status_code != 200 or not best_pdf.content.startswith(b"%PDF"):
                 raise RuntimeError("Synthetic Best Resume PDF download failed.")
