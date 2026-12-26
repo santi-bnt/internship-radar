@@ -253,7 +253,15 @@ def _warm_owner_recommendations(owner: str) -> None:
             resume = db.scalar(select(ResumeProfile).where(ResumeProfile.user_id == owner))
             private_urls = {
                 dashboard.canonical_url(url)
-                for url in db.scalars(select(Job.official_url).where(Job.owner_user_id == owner))
+                for row_urls in db.execute(
+                    select(
+                        Job.canonical_official_url,
+                        Job.research_url,
+                        Job.apply_url,
+                        Job.source_url,
+                    ).where(Job.owner_user_id == owner)
+                )
+                for url in row_urls
                 if url
             }
             for row_values in db.execute(_catalog_projection_query()).yield_per(256):
@@ -266,11 +274,9 @@ def _warm_owner_recommendations(owner: str) -> None:
             "scoring_stages operation=dashboard_recommendation_warm records=%d duration_ms=%.1f",
             scored, (time.perf_counter() - started) * 1000,
         )
-    except Exception as exc:
-        logger.error(
-            "scoring_stages operation=dashboard_recommendation_warm failed=1 error_type=%s",
-            type(exc).__name__,
-        )
+    except Exception:
+        logger.exception("scoring_stages operation=dashboard_recommendation_warm failed=1")
+        raise
     finally:
         with _RECOMMENDATION_WARM_LOCK:
             _RECOMMENDATION_WARMING.discard(owner)

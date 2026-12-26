@@ -5,6 +5,7 @@ import json
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import parse_qs, urlsplit
 
 from fastapi.testclient import TestClient
 import pytest
@@ -326,6 +327,133 @@ def test_smoke_mode_skips_scale_expansion_and_sustained_soak(monkeypatch):
     assert report["status"] == "passed"
     assert report["smoke"] == {"status": "passed", "size": 1412}
     assert "soak" not in report
+
+
+def test_full_benchmark_flow_handles_all_simulated_http_responses(monkeypatch, capsys):
+    class Response:
+        status_code = 200
+
+        def __init__(self, payload=None, content=b"{}", request_id="synthetic-response"):
+            self.payload = payload or {}
+            self.content = content
+            self.headers = {"x-request-id": request_id}
+
+        def json(self):
+            return self.payload
+
+    class SimulatedClient:
+        def __init__(self):
+            self.routes = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def request(self, method, url, *, headers, timeout, json):
+            route = urlsplit(url).path
+            query = parse_qs(urlsplit(url).query)
+            owner = _payload(headers["x-user-identity"])["sub"] if headers and "x-user-identity" in headers else ""
+            self.routes.append((method, route))
+            if route == "/health":
+                return Response({"status": "ok"})
+            if route == "/api/stats":
+                return Response({"opportunity_catalog": {
+                    "total_unique": 1412,
+                    "by_country": {"Mexico": 44},
+                    "guadalajara_zmg": 22,
+                    "public_verified_open": 10,
+                }})
+            if route == "/api/opportunities/page":
+                if query.get("favorite") == ["true"]:
+                    total = 1 if owner == soak.OWNER_A else 0
+                elif query.get("program_type") == ["Research Internship"]:
+                    total = 157
+                elif query.get("country") == ["Mexico"] and query.get("q") == ["Guadalajara"]:
+                    total = 22
+                elif query.get("country") == ["Mexico"]:
+                    total = 44
+                elif query.get("country") == ["United States"]:
+                    total = 356
+                elif query.get("country") == ["Canada"]:
+                    total = 291
+                else:
+                    total = 1
+                score = 67 if owner == soak.OWNER_A else 59
+                return Response({"total": total, "items": [{
+                    "id": -1, "fit_score": score, "notes": "", "status": "Unknown",
+                }] if total else []})
+            if route == "/api/applications":
+                return Response([{"id": 1}] if owner == soak.OWNER_A else [])
+            if route == "/api/resume-studio/resumes" and method == "POST":
+                return Response({"pdf_url": "/api/generated-resumes/10/pdf"})
+            if route == "/api/best-resume/versions" and method == "POST":
+                return Response({"status": "queued"})
+            if route == "/api/best-resume/versions":
+                return Response([{"status": "compiled", "pdf_url": "/api/generated-resumes/20/pdf"}])
+            if route.endswith("/pdf"):
+                return Response({}, b"%PDF-synthetic")
+            return Response({})
+
+    class FakeTime:
+        def __init__(self, perf_counter):
+            self.now = 0.0
+            self._perf_counter = perf_counter
+
+        def monotonic(self):
+            return self.now
+
+        def time(self):
+            return 1_798_000_000.0 + self.now
+
+        def sleep(self, seconds):
+            self.now += seconds
+
+        def perf_counter(self):
+            return self._perf_counter()
+
+    simulated_client = SimulatedClient()
+    fake_time = FakeTime(soak.time.perf_counter)
+    expected = {
+        "Mexico": 44, "United States": 356, "Canada": 291,
+        "Guadalajara ZMG": 22, "verified_open": 10, "research": 157,
+    }
+    monkeypatch.setattr(soak.httpx, "Client", lambda: simulated_client)
+    monkeypatch.setattr(soak, "time", fake_time)
+    monkeypatch.setattr(soak, "seed_database", lambda _size: expected)
+    monkeypatch.setattr(soak, "start_backend", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(soak, "capture_container_diagnostics", lambda *_args: None)
+    monkeypatch.setattr(soak, "record_last_measurement", lambda *_args: None)
+    monkeypatch.setattr(soak, "memory_mib", lambda: 120.0)
+    monkeypatch.setattr(soak, "container_peak_mib", lambda: 130.0)
+    monkeypatch.setattr(soak, "run", lambda command, **_kwargs: json.dumps([{
+        "State": {"Status": "running", "ExitCode": 0, "OOMKilled": False},
+        "RestartCount": 0,
+    }]) if command[:2] == ["docker", "inspect"] else "")
+
+    with TemporaryDirectory(prefix="ir-memory-full-flow-") as directory:
+        report_path = Path(directory) / "memory-soak-results.json"
+        monkeypatch.setattr(sys, "argv", [
+            "render_memory_soak.py", "--image", "synthetic-image", "--mode", "full",
+            "--sizes", "1412", "--soak-minutes", "1", "--report", str(report_path),
+        ])
+
+        assert soak.main() == 0
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+
+    assert report["status"] == "passed"
+    profile_scores = report["scale"][0]["profile_scores"]
+    assert profile_scores["same_opportunity_id"] == -1
+    assert profile_scores["owner_a"] == 67 and profile_scores["owner_b"] == 59
+    assert report["soak"]["cycles"] == 2
+    assert report["restart"]["status"] == "passed"
+    assert ("GET", "/api/opportunities/page") in simulated_client.routes
+    assert ("POST", "/api/kospie/analyze") in simulated_client.routes
+    assert ("GET", "/api/generated-resumes/10/pdf") in simulated_client.routes
+    assert ("GET", "/api/generated-resumes/20/pdf") in simulated_client.routes
+    assert ("GET", "/api/jobs") in simulated_client.routes
+    capsys.readouterr()
 
 
 def test_container_diagnostics_keep_only_allowlisted_sanitized_sql_telemetry(monkeypatch):

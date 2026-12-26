@@ -430,6 +430,42 @@ def test_unified_dashboard_summary_handles_full_catalog_without_n_plus_one(monke
     assert selects - first_selects <= 8
 
 
+def test_dashboard_recommendation_warm_uses_mapped_private_job_urls(monkeypatch, caplog):
+    class Result:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def yield_per(self, _size):
+            return iter(self.rows)
+
+        def __iter__(self):
+            return iter(self.rows)
+
+    class Session:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        @staticmethod
+        def scalar(_statement):
+            return None
+
+        @staticmethod
+        def execute(statement):
+            if "FROM jobs" in str(statement):
+                return Result([("https://example.org/private-role", "", "", "")])
+            return Result([])
+
+    monkeypatch.setattr(shared_opportunities, "SessionLocal", Session)
+    with caplog.at_level("INFO", logger="internship_radar.scoring"):
+        shared_opportunities._warm_owner_recommendations("worker-regression")
+
+    assert "operation=dashboard_recommendation_warm records=0" in caplog.text
+    assert "dashboard_recommendation_warm failed" not in caplog.text
+
+
 @pytest.mark.parametrize("size", [1412, 5000, 10000])
 def test_large_catalog_projection_reuses_owner_score_cache(size, monkeypatch):
     monkeypatch.setattr(shared_opportunities, "_schedule_owner_recommendation_warm", lambda _owner: None)

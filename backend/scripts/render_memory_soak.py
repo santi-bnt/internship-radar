@@ -557,7 +557,8 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
                 )
                 for email, owner in ((EMAIL_A, OWNER_A), (EMAIL_B, OWNER_B))
             ]
-            concurrent = [future.result() for future in futures]
+            concurrent_results = [future.result() for future in futures]
+        concurrent = [response for response, _elapsed in concurrent_results]
         if any(response.status_code != 200 for response in concurrent):
             raise RuntimeError("Concurrent requests for different users failed.")
         results["concurrent_users"] = "passed"
@@ -572,7 +573,9 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
         if size == 1412:
             studio, _ = request(client, "/api/resume-studio/resumes", identity_headers(EMAIL_A, OWNER_A), method="POST", report=report)
             studio_pdf_url = studio.json().get("pdf_url") if studio.status_code == 200 else None
-            studio_pdf = request(client, studio_pdf_url, identity_headers(EMAIL_A, OWNER_A), report=report)[0] if studio_pdf_url else None
+            studio_pdf = None
+            if studio_pdf_url:
+                studio_pdf, _ = request(client, studio_pdf_url, identity_headers(EMAIL_A, OWNER_A), report=report)
             if not studio_pdf or studio_pdf.status_code != 200 or not studio_pdf.content.startswith(b"%PDF"):
                 raise RuntimeError("Synthetic Resume Studio PDF generation/download failed.")
 
@@ -686,7 +689,8 @@ def main() -> int:
             health_timeout = httpx.Timeout(connect=1.0, read=2.0, write=2.0, pool=1.0)
             while time.monotonic() < deadline:
                 try:
-                    if request(client, "/health", {}, report=report, timeout_override=health_timeout)[0].status_code == 200:
+                    health_response, _ = request(client, "/health", {}, report=report, timeout_override=health_timeout)
+                    if health_response.status_code == 200:
                         break
                 except httpx.HTTPError:
                     time.sleep(1)
