@@ -675,7 +675,7 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
             "owner_b_cold_or_warm_latency_ms": round(second_elapsed * 1000, 1),
         }
         persistence_query = (
-            f"/api/opportunities/page?q=Synthetic%20Opportunity%20{size - 1}&page_size=1"
+            f"/api/opportunities/page?q=Synthetic%20Opportunity%20{size - 1}&country=Europe&page_size=1"
         )
         score_snapshots = []
         for email, owner in ((EMAIL_A, OWNER_A), (EMAIL_B, OWNER_B)):
@@ -929,7 +929,10 @@ def main() -> int:
         if restarted.status_code != 200 or restarted.json()["opportunity_catalog"]["total_unique"] != expected_final_size:
             raise RuntimeError("Persistent PostgreSQL catalog did not survive full backend restart.")
         persisted_scores = report["scale"][-1]["score_persistence_snapshot"]
-        score_query = f"/api/opportunities/page?q=Synthetic%20Opportunity%20{sizes[-1] - 1}&page_size=1"
+        score_query = (
+            f"/api/opportunities/page?q=Synthetic%20Opportunity%20{sizes[-1] - 1}"
+            "&country=Europe&page_size=1"
+        )
         after_restart = []
         observed_scores = []
         with httpx.Client() as client:
