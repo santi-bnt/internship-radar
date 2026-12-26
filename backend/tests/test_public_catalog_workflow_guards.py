@@ -21,6 +21,7 @@ def test_public_catalog_migration_is_manual_preflight_first_and_confirmed():
     assert "inputs.confirm_apply == 'yes' && inputs.backup_confirmed == 'yes'" in workflow
     assert 'python -m alembic upgrade "$TARGET_REVISION"' in workflow
     assert "20261223_42" in workflow
+    assert "20261226_43" in workflow
     assert "20261104_33" in workflow
     assert "Read-only Neon revision and schema audit" in workflow
     assert "inputs.mode == 'audit'" in workflow
@@ -44,6 +45,7 @@ def test_migration_workflow_quotes_revision_and_confirmation_yaml_scalars():
         "20261104_33",
         "20261222_41",
         "20261223_42",
+        "20261226_43",
     ]
 
     confirmation_inputs = re.search(
@@ -169,12 +171,12 @@ def test_public_catalog_migration_keeps_the_neon_40_lineage():
     assert '"20261222_41": {"20261104_33", "20261112_40"}' in preflight
 
 
-def test_alembic_has_one_linear_head_through_revision_42():
+def test_alembic_has_one_linear_head_through_revision_43():
     config = Config(str(ROOT / "backend/alembic.ini"))
     config.set_main_option("script_location", str(ROOT / "backend/alembic"))
     scripts = ScriptDirectory.from_config(config)
 
-    assert scripts.get_heads() == ["20261223_42"]
+    assert scripts.get_heads() == ["20261226_43"]
     expected_chain = {
         "20261109_34": "20261104_33",
         "20261110_35": "20261109_34",
@@ -185,6 +187,7 @@ def test_alembic_has_one_linear_head_through_revision_42():
         "20261112_40": "20261112_39",
         "20261222_41": "20261112_40",
         "20261223_42": "20261222_41",
+        "20261226_43": "20261223_42",
     }
     for revision, parent in expected_chain.items():
         assert scripts.get_revision(revision).down_revision == parent
@@ -204,6 +207,7 @@ def test_preflight_accepts_schema_equivalent_revision_33_or_40_for_catalog():
     check_public_catalog_migration.require_expected_revision(["20261104_33"], "20261222_41")
     check_public_catalog_migration.require_expected_revision(["20261112_40"], "20261222_41")
     check_public_catalog_migration.require_expected_revision(["20261222_41"], "20261223_42")
+    check_public_catalog_migration.require_expected_revision(["20261223_42"], "20261226_43")
     check_public_catalog_migration.require_expected_revision(["20261101_32"], "20261104_33")
     with pytest.raises(SystemExit, match="Revision 20261104_33 must run first.*backfills discovery evidence"):
         check_public_catalog_migration.require_expected_revision(["20261101_32"], "20261222_41")
@@ -220,3 +224,26 @@ def test_tracking_migration_is_additive_and_owner_scoped():
     assert 'UniqueConstraint("owner_user_id", "public_opportunity_id"' in migration
     assert 'ForeignKey("public_opportunities.id", ondelete="CASCADE")' in migration
     assert 'ForeignKey("jobs.id", ondelete="SET NULL")' in migration
+
+
+def test_evaluation_batch_workflow_is_manual_confirmed_serialized_and_not_scheduled():
+    workflow = (ROOT / ".github/workflows/public-opportunity-evaluations.yml").read_text(encoding="utf-8-sig")
+    assert "workflow_dispatch:" in workflow
+    assert "schedule:" not in workflow
+    assert 'default: "no"' in workflow
+    assert "inputs.confirm_write == 'yes'" in workflow
+    assert "cancel-in-progress: false" in workflow
+    assert "secrets.DATABASE_URL" in workflow
+    assert "public_opportunity_evaluation_jobs" in workflow
+    assert "20261226_43" in workflow
+    assert "scripts/process_public_opportunity_evaluations.py" in workflow
+
+
+def test_persistent_evaluation_migration_is_additive_after_tracking():
+    migration = (ROOT / "backend/alembic/versions/20261226_43_persistent_public_evaluations.py").read_text(encoding="utf-8-sig")
+    assert 'down_revision = "20261223_42"' in migration
+    assert 'UniqueConstraint("owner_user_id", "public_opportunity_id"' in migration
+    assert 'ForeignKey("public_opportunities.id", ondelete="CASCADE")' in migration
+    assert "profile_version" in migration and "opportunity_version" in migration and "algorithm_version" in migration
+    assert "lease_until" in migration and "attempts" in migration and "last_error_code" in migration
+    assert "DELETE FROM" not in migration and "UPDATE jobs" not in migration

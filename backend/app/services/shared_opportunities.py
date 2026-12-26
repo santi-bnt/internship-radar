@@ -2,28 +2,37 @@
 from __future__ import annotations
 
 import hashlib
-import heapq
 import logging
 import re
-import threading
 import time
 import unicodedata
-from collections import OrderedDict, Counter
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
-from concurrent.futures import Future
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass
 
-from sqlalchemy import and_, func, inspect, or_, select, text
+from sqlalchemy import and_, case, func, inspect, or_, select, text
 from sqlalchemy.orm import Session
 
-from app.db.session import SessionLocal
-from app.models import Job, PublicOpportunity, PublicOpportunityTracking, ResumeProfile, UserProfile
+from app.models import (
+    Job,
+    PublicOpportunity,
+    PublicOpportunityEvaluation,
+    PublicOpportunityEvaluationJob,
+    PublicOpportunityTracking,
+    ResumeProfile,
+    UserProfile,
+)
 from app.schemas.opportunities import OpportunityInput
 from app.services import opportunity_dashboard as dashboard
-from app.services.memory_metrics import measure_operation, record_scoring_stage, scoring_stage_scope
+from app.services.memory_metrics import record_scoring_stage, scoring_stage_scope
 from app.services.normalization import scoped_clean_text_cache
 from app.services.scoring import analyze_job
+from app.services.public_opportunity_evaluations import (
+    ALGORITHM_VERSION,
+    enqueue_owner_evaluations,
+    opportunity_version,
+    profile_version,
+)
 
 OVERLAY_FIELDS = frozenset({
     "notes", "status", "priority", "favorite", "compatibility_notes",
@@ -33,15 +42,6 @@ OVERLAY_FIELDS = frozenset({
     "research_areas", "lab", "professor",
 })
 
-_EVALUATION_CACHE: OrderedDict[tuple[str, int, str, str, str], dict] = OrderedDict()
-_EVALUATION_CACHE_LOCK = threading.RLock()
-_EVALUATION_CACHE_LIMIT = 10_000
-_EVALUATION_INFLIGHT: dict[tuple[str, int, str, str, str], Future] = {}
-_OWNER_EVALUATION_VERSION: OrderedDict[str, tuple[str, str]] = OrderedDict()
-_OWNER_EVALUATION_VERSION_LIMIT = 4_096
-_RECOMMENDATION_WARM_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="catalog-score-warm")
-_RECOMMENDATION_WARM_LOCK = threading.Lock()
-_RECOMMENDATION_WARMING: set[str] = set()
 logger = logging.getLogger("internship_radar.scoring")
 
 
@@ -151,10 +151,26 @@ def _public_search_statement(db: Session, owner: str, query: str):
     fields absent from the shared row.
     """
     terms = [term for term in _normalize_search(query).split() if term]
-    if not terms or any(not term.isascii() for term in terms) or db.bind is None:
+    if not terms or db.bind is None:
         return None
     dialect = db.bind.dialect.name
-    if dialect != "postgresql":
+    if dialect == "sqlite" and all(term.isascii() for term in terms):
+        searchable = (
+            PublicOpportunity.title, PublicOpportunity.company, PublicOpportunity.country,
+            PublicOpportunity.location, PublicOpportunity.description,
+        )
+        tracked_ids = select(PublicOpportunityTracking.public_opportunity_id).where(
+            PublicOpportunityTracking.owner_user_id == owner
+        )
+        predicates = []
+        for term in terms:
+            escaped = term.replace("%", "\\%").replace("_", "\\_")
+            predicates.append(or_(
+                *(func.lower(column).like(f"%{escaped}%", escape="\\") for column in searchable),
+                PublicOpportunity.id.in_(tracked_ids),
+            ))
+        return and_(*predicates)
+    if any(not term.isascii() for term in terms) or dialect != "postgresql":
         return None
 
     searchable = (
@@ -179,109 +195,6 @@ def _public_search_statement(db: Session, owner: str, query: str):
 
 def _timestamp(value) -> str:
     return value.isoformat() if value is not None else ""
-
-
-def _cached_profile_evaluation(owner: str, row: PublicOpportunity, profile: UserProfile | None, resume: ResumeProfile | None) -> dict:
-    key = (owner, row.id, row.payload_hash, _timestamp(getattr(profile, "updated_at", None)), _timestamp(getattr(resume, "updated_at", None)))
-    version = (key[3], key[4])
-    with _EVALUATION_CACHE_LOCK:
-        previous_version = _OWNER_EVALUATION_VERSION.get(owner)
-        if previous_version is not None and previous_version != version:
-            for stale_key in [cached_key for cached_key in _EVALUATION_CACHE if cached_key[0] == owner]:
-                _EVALUATION_CACHE.pop(stale_key, None)
-        _OWNER_EVALUATION_VERSION[owner] = version
-        _OWNER_EVALUATION_VERSION.move_to_end(owner)
-        while len(_OWNER_EVALUATION_VERSION) > _OWNER_EVALUATION_VERSION_LIMIT:
-            _OWNER_EVALUATION_VERSION.popitem(last=False)
-        cached = _EVALUATION_CACHE.get(key)
-        if cached is not None:
-            _EVALUATION_CACHE.move_to_end(key)
-            record_scoring_stage("score_cache_hit")
-            return cached
-        pending = _EVALUATION_INFLIGHT.get(key)
-        if pending is None:
-            pending = Future()
-            _EVALUATION_INFLIGHT[key] = pending
-            calculate = True
-        else:
-            calculate = False
-    if not calculate:
-        record_scoring_stage("score_cache_wait")
-        return pending.result()
-
-    try:
-        record_scoring_stage("score_cache_miss")
-        evaluation_started = time.perf_counter()
-        evaluation = _profile_evaluation(row, profile, resume)
-        record_scoring_stage("evaluation", (time.perf_counter() - evaluation_started) * 1000)
-    except BaseException as exc:
-        with _EVALUATION_CACHE_LOCK:
-            _EVALUATION_INFLIGHT.pop(key, None)
-            pending.set_exception(exc)
-        raise
-    with _EVALUATION_CACHE_LOCK:
-        _EVALUATION_CACHE[key] = evaluation
-        _EVALUATION_CACHE.move_to_end(key)
-        _EVALUATION_INFLIGHT.pop(key, None)
-        while len(_EVALUATION_CACHE) > _EVALUATION_CACHE_LIMIT:
-            _EVALUATION_CACHE.popitem(last=False)
-        pending.set_result(evaluation)
-    return evaluation
-
-
-def _cached_evaluation_if_present(
-    owner: str,
-    row: _CatalogProjection,
-    profile: UserProfile | None,
-    resume: ResumeProfile | None,
-) -> dict | None:
-    key = (owner, row.id, row.payload_hash, _timestamp(getattr(profile, "updated_at", None)),
-           _timestamp(getattr(resume, "updated_at", None)))
-    with _EVALUATION_CACHE_LOCK:
-        cached = _EVALUATION_CACHE.get(key)
-        if cached is not None:
-            _EVALUATION_CACHE.move_to_end(key)
-        return cached
-
-
-def _warm_owner_recommendations(owner: str) -> None:
-    started = time.perf_counter()
-    scored = 0
-    try:
-        with SessionLocal() as db, scoring_stage_scope("recommendation_warm"):
-            profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == owner))
-            resume = db.scalar(select(ResumeProfile).where(ResumeProfile.user_id == owner))
-            private_urls = {
-                dashboard.canonical_url(url)
-                for url in db.scalars(select(Job.official_url).where(Job.owner_user_id == owner))
-                if url
-            }
-            for row_values in db.execute(_catalog_projection_query()).yield_per(256):
-                row = _catalog_projection(row_values)
-                if dashboard.canonical_url(row.official_url) in private_urls:
-                    continue
-                _cached_profile_evaluation(owner, row, profile, resume)
-                scored += 1
-        logger.info(
-            "scoring_stages operation=dashboard_recommendation_warm records=%d duration_ms=%.1f",
-            scored, (time.perf_counter() - started) * 1000,
-        )
-    except Exception as exc:
-        logger.error(
-            "scoring_stages operation=dashboard_recommendation_warm failed=1 error_type=%s",
-            type(exc).__name__,
-        )
-    finally:
-        with _RECOMMENDATION_WARM_LOCK:
-            _RECOMMENDATION_WARMING.discard(owner)
-
-
-def _schedule_owner_recommendation_warm(owner: str) -> None:
-    with _RECOMMENDATION_WARM_LOCK:
-        if owner in _RECOMMENDATION_WARMING:
-            return
-        _RECOMMENDATION_WARMING.add(owner)
-    _RECOMMENDATION_WARM_EXECUTOR.submit(_warm_owner_recommendations, owner)
 
 
 def validate_tracking_schema(engine) -> dict[str, int | bool]:
@@ -309,6 +222,54 @@ def validate_tracking_schema(engine) -> dict[str, int | bool]:
         if not all(allowed):
             raise RuntimeError("Database role lacks SELECT/INSERT/UPDATE on user-scoped tracking")
     return {"columns": len(columns), "owner_scoped_unique": True, "foreign_keys": len(foreign_keys)}
+
+
+def validate_evaluation_schema(engine) -> dict[str, int | bool]:
+    inspector = inspect(engine)
+    expected = {
+        "public_opportunity_evaluations": {
+            "id", "owner_user_id", "public_opportunity_id", "profile_version", "opportunity_version",
+            "algorithm_version", "score", "eligibility_status", "recommendation", "result", "evaluated_at", "valid_until",
+        },
+        "public_opportunity_evaluation_jobs": {
+            "id", "owner_user_id", "public_opportunity_id", "profile_version", "opportunity_version",
+            "algorithm_version", "status", "attempts", "available_at", "lease_until", "last_error_code", "created_at", "updated_at",
+        },
+    }
+    expected_indexes = {
+        "public_opportunity_evaluations": {"ix_public_evaluation_owner_score", "ix_public_evaluation_owner_eligibility"},
+        "public_opportunity_evaluation_jobs": {"ix_public_evaluation_job_ready", "ix_public_evaluation_job_owner"},
+    }
+    tables = set(inspector.get_table_names())
+    if not set(expected).issubset(tables):
+        raise RuntimeError("Persistent public evaluation migration has not been applied")
+    for table, columns_expected in expected.items():
+        actual = {column["name"] for column in inspector.get_columns(table)}
+        if actual != columns_expected:
+            raise RuntimeError(f"Unexpected persistent evaluation columns in {table}")
+        foreign_keys = {tuple(item["constrained_columns"]): item["referred_table"] for item in inspector.get_foreign_keys(table)}
+        if foreign_keys != {("public_opportunity_id",): "public_opportunities"}:
+            raise RuntimeError(f"Unexpected foreign key in {table}")
+        unique = {tuple(item["column_names"]) for item in inspector.get_unique_constraints(table)}
+        if ("owner_user_id", "public_opportunity_id") not in unique:
+            raise RuntimeError(f"Rows in {table} are not uniquely owner-scoped")
+        indexes = {item["name"] for item in inspector.get_indexes(table)}
+        if not expected_indexes[table].issubset(indexes):
+            raise RuntimeError(f"Persistent evaluation indexes are incomplete in {table}")
+    job_checks = {item["name"] for item in inspector.get_check_constraints("public_opportunity_evaluation_jobs")}
+    if job_checks != {"ck_public_evaluation_job_status", "ck_public_evaluation_job_attempts_nonnegative"}:
+        raise RuntimeError("Persistent evaluation job checks are missing or unexpected")
+    if engine.dialect.name == "postgresql":
+        with engine.connect() as connection:
+            for table in expected:
+                privileges = connection.execute(text(
+                    "SELECT has_table_privilege(current_user, :table_name, 'SELECT'), "
+                    "has_table_privilege(current_user, :table_name, 'INSERT'), "
+                    "has_table_privilege(current_user, :table_name, 'UPDATE')"
+                ), {"table_name": f"public.{table}"}).one()
+                if not all(privileges):
+                    raise RuntimeError(f"Database role lacks required access to {table}")
+    return {"tables": len(expected), "owner_scoped_unique": True, "profile_values_persisted": False}
 
 
 def _city(location: str, country: str) -> str:
@@ -372,6 +333,12 @@ def _profile_evaluation(row: PublicOpportunity, profile: UserProfile | None, res
     if profile is None:
         return {"score": None, "eligibility_status": "UNKNOWN", "recommendation": "Review profile", "reasons": ["Complete a profile to calculate a personal match."], "matched_skills": [], "missing_required_skills": []}
     materialize_started = time.perf_counter()
+    posted_at = None
+    if row.posted_date:
+        posted_at = datetime.combine(row.posted_date, datetime.min.time(), tzinfo=timezone.utc)
+    expires_at = None
+    if row.deadline:
+        expires_at = datetime.combine(row.deadline + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc)
     job = Job(
         title=row.title,
         company=row.company,
@@ -393,6 +360,8 @@ def _profile_evaluation(row: PublicOpportunity, profile: UserProfile | None, res
         status="active" if row.status in {"open", "active"} else "saved",
         first_seen_at=row.imported_at,
         last_checked_at=row.evidence_checked_at,
+        official_posted_at=posted_at,
+        expires_at=expires_at,
         research_areas=[],
     )
     record_scoring_stage("job_materialization", (time.perf_counter() - materialize_started) * 1000)
@@ -409,12 +378,27 @@ def _profile_evaluation(row: PublicOpportunity, profile: UserProfile | None, res
     }
 
 
-def _as_dashboard_row(row: PublicOpportunity, record: PublicOpportunityTracking | None, profile: UserProfile | None = None, resume: ResumeProfile | None = None, *, owner: str = "") -> dict:
+def _as_dashboard_row(
+    row: PublicOpportunity,
+    record: PublicOpportunityTracking | None,
+    evaluation: dict | None = None,
+    calculation_status: str = "queued",
+) -> dict:
     details = record.details or {} if record else {}
     materialize_started = time.perf_counter()
     value = _public_input(row, details).model_dump(mode="json")
     record_scoring_stage("response_materialization", (time.perf_counter() - materialize_started) * 1000)
-    evaluation = _cached_profile_evaluation(owner, row, profile, resume) if owner else _profile_evaluation(row, profile, resume)
+    evaluation = evaluation or {
+        "score": None,
+        "eligibility_status": "UNKNOWN",
+        "recommendation": "Evaluation failed" if calculation_status == "failed" else "Evaluation queued",
+        "reasons": ["The personalized evaluation exhausted its controlled retries." if calculation_status == "failed" else "A personalized evaluation is queued for background processing."],
+        "matched_skills": [],
+        "missing_required_skills": [],
+        "calculation_status": calculation_status,
+    }
+    if "calculation_status" not in evaluation:
+        evaluation = {**evaluation, "calculation_status": "ready"}
     score = evaluation["score"]
     compatibility = "Unknown" if score is None else "Strong" if score >= 75 else "Partial" if score >= 50 else "Low"
     value.update(
@@ -440,10 +424,20 @@ def _project_for_owner(
     query: str = "",
 ) -> tuple[list[dict], list[_CatalogProjection]]:
     projection_started = time.perf_counter()
-    scoring_ms = 0.0
     scoring_count = 0
     profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == owner))
     resume = db.scalar(select(ResumeProfile).where(ResumeProfile.user_id == owner))
+    expected_profile_version = profile_version(profile, resume)
+    now = datetime.now(timezone.utc)
+    evaluations = {
+        item.public_opportunity_id: item
+        for item in db.scalars(select(PublicOpportunityEvaluation).where(
+            PublicOpportunityEvaluation.owner_user_id == owner,
+            PublicOpportunityEvaluation.profile_version == expected_profile_version,
+            PublicOpportunityEvaluation.algorithm_version == ALGORITHM_VERSION,
+            or_(PublicOpportunityEvaluation.valid_until.is_(None), PublicOpportunityEvaluation.valid_until > now),
+        ))
+    }
     records = db.execute(select(
         PublicOpportunityTracking.public_opportunity_id,
         PublicOpportunityTracking.details,
@@ -453,6 +447,12 @@ def _project_for_owner(
     by_public_id = {
         public_id: _TrackingProjection(details or {}, updated_at, materialized_job_id)
         for public_id, details, updated_at, materialized_job_id in records
+    }
+    jobs_by_public_id = {
+        job.public_opportunity_id: job
+        for job in db.scalars(select(PublicOpportunityEvaluationJob).where(
+            PublicOpportunityEvaluationJob.owner_user_id == owner
+        ))
     }
     private_urls = {
         dashboard.canonical_url(str(item.get("official_url") or ""))
@@ -475,21 +475,23 @@ def _project_for_owner(
                 continue
             visible_rows.append(row)
             record = by_public_id.get(row.id)
-            score_started = time.perf_counter()
-            shared.append(_as_dashboard_row(row, record, profile, resume, owner=owner))
-            scoring_ms += (time.perf_counter() - score_started) * 1000
-            scoring_count += 1
+            persisted = evaluations.get(row.id)
+            evaluation = persisted.result if persisted is not None and persisted.opportunity_version == row.payload_hash else None
+            job = jobs_by_public_id.get(row.id)
+            calculation_status = "failed" if job is not None and job.status == "failed" and job.attempts >= 5 else "queued"
+            shared.append(_as_dashboard_row(row, record, evaluation, calculation_status))
+            scoring_count += persisted is not None
     logger.info(
-        "scoring_stages operation=owner_projection candidates=%d scored_or_cached=%d scoring_ms=%.1f total_ms=%.1f",
+        "scoring_stages operation=owner_projection candidates=%d persisted_evaluations=%d request_scoring_ms=0 total_ms=%.1f",
         len(visible_rows),
         scoring_count,
-        scoring_ms,
         (time.perf_counter() - projection_started) * 1000,
     )
     return existing_jobs + shared, visible_rows
 
 
 def list_for_owner(db: Session, owner: str, existing_jobs: list[dict]) -> list[dict]:
+    enqueue_owner_evaluations(db, owner)
     return _project_for_owner(db, owner, existing_jobs)[0]
 
 
@@ -522,127 +524,133 @@ _EUROPE_COUNTRIES = {
 
 
 def summary_for_owner(db: Session, owner: str, existing_jobs: list[dict] | None = None) -> dict:
-    """Build dashboard aggregates without materializing a second full public projection."""
+    """Return SQL aggregates plus persisted recommendations without scoring work."""
     private = existing_jobs if existing_jobs is not None else dashboard.list_opportunities(db, owner)
-    with measure_operation("dashboard_catalog_summary") as measurement:
-        profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == owner))
-        resume = db.scalar(select(ResumeProfile).where(ResumeProfile.user_id == owner))
-        tracked = {
-            public_id: details or {}
-            for public_id, details in db.execute(
-                select(PublicOpportunityTracking.public_opportunity_id, PublicOpportunityTracking.details)
-                .where(PublicOpportunityTracking.owner_user_id == owner)
-            )
-        }
-        private_urls = {
-            dashboard.canonical_url(str(item.get("official_url") or ""))
-            for item in private if item.get("official_url")
-        }
-        countries: Counter[str] = Counter()
-        categories: Counter[str] = Counter()
-        zmg = verified_open = unknown_status = shared_count = 0
-        recommendation_cache_hits = 0
-        favorite_count = sum(bool(item.get("favorite")) for item in private)
-        public_best: list[tuple[int, str, int, dict]] = []
-        public_recent: list[tuple[str, int, dict]] = []
-        private_best = sorted(
-            private,
-            key=lambda item: (item.get("fit_score") if item.get("fit_score") is not None else -1, str(item.get("program") or "")),
-            reverse=True,
-        )[:6]
-        private_recent = sorted(private, key=lambda item: str(item.get("created_at") or ""), reverse=True)[:6]
-        for row_values in db.execute(_catalog_projection_query()).yield_per(256):
-            row = _catalog_projection(row_values)
-            if dashboard.canonical_url(row.official_url) in private_urls:
-                continue
-            shared_count += 1
-            record_details = tracked.get(row.id, {})
-            country = row.country or "Unknown"
-            if country == "Unknown" and re.search(r"(?i)(guadalajara|jalisco|,\s*mexico\b)", row.location or ""):
-                country = "Mexico"
-            country_group = _country_group(country, row.location or "")
-            countries[country_group] += 1
-            program_type = "Research Internship" if row.category == "research" else "Fellowship" if row.category == "ai_fellowship" else "Industry Internship"
-            categories["Research" if "research" in program_type.casefold() else "Industry"] += 1
-            city = _city(row.location or "", country)
-            if country_group == "Mexico" and _GUADALAJARA_METRO.search(f"{city} {row.location or ''}"):
-                zmg += 1
-            status = {"open": "Open", "closed": "Closed", "active": "Open", "expired": "Closed"}.get((row.status or "unknown").casefold(), "Unknown")
-            item = {
-                "id": -row.id,
-                "program": row.title,
-                "organization": row.company,
-                "country": country,
-                "city": city,
-                "program_type": program_type,
-                "status": status,
-                "fit_score": None,
-                "eligibility_status": "UNKNOWN",
-                "official_url": row.official_url,
-                "created_at": _timestamp(row.imported_at),
-            }
-            if (row.status or "").casefold() in {"open", "active"} and row.evidence_checked_at is not None and bool(row.evidence_source):
-                verified_open += 1
-            if (row.status or "unknown").casefold() not in {"open", "active", "closed", "expired"} or row.evidence_checked_at is None or not row.evidence_source:
-                unknown_status += 1
-            favorite_count += bool(record_details.get("favorite"))
-            evaluation = _cached_evaluation_if_present(owner, row, profile, resume)
-            if evaluation is not None:
-                recommendation_cache_hits += 1
-                item["fit_score"] = evaluation["score"]
-                item["eligibility_status"] = evaluation["eligibility_status"]
-                score_key = evaluation["score"] if evaluation["score"] is not None else -1
-                heapq.heappush(public_best, (score_key, row.title, -row.id, item))
-                if len(public_best) > 6:
-                    heapq.heappop(public_best)
-            heapq.heappush(public_recent, (_timestamp(row.imported_at), -row.id, item))
-            if len(public_recent) > 6:
-                heapq.heappop(public_recent)
+    started = time.perf_counter()
+    profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == owner))
+    resume = db.scalar(select(ResumeProfile).where(ResumeProfile.user_id == owner))
+    expected_profile = profile_version(profile, resume)
+    queued = enqueue_owner_evaluations(db, owner)
+    private_urls = {
+        dashboard.canonical_url(str(item.get("official_url") or ""))
+        for item in private if item.get("official_url")
+    }
+    public_urls = db.execute(select(PublicOpportunity.id, PublicOpportunity.official_url)).all()
+    duplicate_ids = [row_id for row_id, url in public_urls if dashboard.canonical_url(url) in private_urls]
+    base = select(PublicOpportunity).where(
+        PublicOpportunity.id.not_in(duplicate_ids) if duplicate_ids else True
+    )
+    shared_count = db.scalar(select(func.count()).select_from(base.subquery())) or 0
 
-        for item in private:
-            country_group = _country_group(str(item.get("country") or ""), str(item.get("location") or ""))
-            countries[country_group] += 1
-            program_type = str(item.get("program_type") or "").casefold()
-            categories["Research" if "research" in program_type else "Industry" if program_type else "Other"] += 1
-            if country_group == "Mexico" and _GUADALAJARA_METRO.search(f"{item.get('city', '')} {item.get('location', '')}"):
-                zmg += 1
+    countries: Counter[str] = Counter()
+    for country, location, count in db.execute(
+        select(PublicOpportunity.country, PublicOpportunity.location, func.count(PublicOpportunity.id))
+        .where(PublicOpportunity.id.not_in(duplicate_ids) if duplicate_ids else True)
+        .group_by(PublicOpportunity.country, PublicOpportunity.location)
+    ):
+        countries[_country_group(country or "Unknown", location or "")] += count
+    categories = Counter(dict(db.execute(
+        select(PublicOpportunity.category, func.count(PublicOpportunity.id))
+        .where(PublicOpportunity.id.not_in(duplicate_ids) if duplicate_ids else True)
+        .group_by(PublicOpportunity.category)
+    ).all()))
+    category_totals = Counter()
+    for category, count in categories.items():
+        category_totals["Research" if (category or "").casefold() == "research" else "Industry"] += count
+    zmg_terms = ("%guadalajara%", "%zapopan%", "%tlaquepaque%", "%tonala%", "%tonalá%", "%tlajomulco%", "%el salto%")
+    metro = or_(*(PublicOpportunity.location.ilike(term) for term in zmg_terms))
+    mexico_or_unknown_fallback = or_(
+        func.lower(func.trim(PublicOpportunity.country)).in_(("mexico", "mÃ©xico", "mx")),
+        and_(func.lower(func.trim(PublicOpportunity.country)).in_(("", "unknown", "unspecified")),
+             or_(PublicOpportunity.location.ilike("%jalisco%"), PublicOpportunity.location.ilike("%, mexico%"), metro)),
+    )
+    zmg = db.scalar(select(func.count(PublicOpportunity.id)).where(
+        PublicOpportunity.id.not_in(duplicate_ids) if duplicate_ids else True,
+        mexico_or_unknown_fallback, metro,
+    )) or 0
+    verified_open = db.scalar(select(func.count(PublicOpportunity.id)).where(
+        PublicOpportunity.id.not_in(duplicate_ids) if duplicate_ids else True,
+        func.lower(PublicOpportunity.status).in_(("open", "active")),
+        PublicOpportunity.evidence_checked_at.is_not(None), PublicOpportunity.evidence_source != "",
+    )) or 0
+    known_status = func.lower(PublicOpportunity.status).in_(("open", "active", "closed", "expired"))
+    unknown_status = db.scalar(select(func.count(PublicOpportunity.id)).where(
+        PublicOpportunity.id.not_in(duplicate_ids) if duplicate_ids else True,
+        or_(~known_status, PublicOpportunity.evidence_checked_at.is_(None), PublicOpportunity.evidence_source == ""),
+    )) or 0
 
-        def display(item: dict) -> dict:
-            return {
-                "id": item["id"], "program": item.get("program", ""), "organization": item.get("organization", ""),
-                "country": item.get("country", "Unknown"), "city": item.get("city", "Unknown"),
-                "program_type": item.get("program_type", "Unknown"), "status": item.get("status", "Unknown"),
-                "fit_score": item.get("fit_score"),
-                "eligibility_status": item.get("eligibility_status") or (item.get("profile_evaluation") or {}).get("eligibility_status", "UNKNOWN"),
-                "official_url": item.get("official_url", ""),
-            }
-
-        best_candidates = [*private_best, *(entry[3] for entry in public_best)]
-        best = sorted(best_candidates, key=lambda item: (item.get("fit_score") if item.get("fit_score") is not None else -1, str(item.get("program") or "")), reverse=True)[:6]
-        recent_candidates = [*private_recent, *(entry[2] for entry in public_recent)]
-        recent = sorted(recent_candidates, key=lambda item: str(item.get("created_at") or ""), reverse=True)[:6]
-        measurement.records_processed = shared_count
-        recommendations_ready = recommendation_cache_hits == shared_count
-        if not recommendations_ready:
-            _schedule_owner_recommendation_warm(owner)
-        logger.info(
-            "scoring_stages operation=dashboard_catalog_summary records=%d cached_scores=%d recommendations=%s",
-            shared_count, recommendation_cache_hits, "ready" if recommendations_ready else "calculating",
+    tracking_favorite = PublicOpportunityTracking.details["favorite"].as_boolean().is_(True)
+    favorite_count = sum(bool(item.get("favorite")) for item in private) + (db.scalar(
+        select(func.count(PublicOpportunityTracking.id)).where(
+            PublicOpportunityTracking.owner_user_id == owner, tracking_favorite,
+            PublicOpportunityTracking.public_opportunity_id.not_in(duplicate_ids) if duplicate_ids else True,
         )
+    ) or 0)
+    now = datetime.now(timezone.utc)
+    valid_evaluation = and_(
+        PublicOpportunityEvaluation.owner_user_id == owner,
+        PublicOpportunityEvaluation.profile_version == expected_profile,
+        PublicOpportunityEvaluation.algorithm_version == ALGORITHM_VERSION,
+        PublicOpportunityEvaluation.opportunity_version == PublicOpportunity.payload_hash,
+        or_(PublicOpportunityEvaluation.valid_until.is_(None), PublicOpportunityEvaluation.valid_until > now),
+    )
+    public_best_rows = db.execute(
+        select(PublicOpportunity, PublicOpportunityEvaluation)
+        .join(PublicOpportunityEvaluation, and_(
+            PublicOpportunityEvaluation.public_opportunity_id == PublicOpportunity.id, valid_evaluation
+        ))
+        .where(PublicOpportunity.id.not_in(duplicate_ids) if duplicate_ids else True)
+        .order_by(PublicOpportunityEvaluation.score.desc().nulls_last(), PublicOpportunity.title.asc())
+        .limit(6)
+    ).all()
+    public_recent_rows = db.scalars(base.order_by(PublicOpportunity.imported_at.desc(), PublicOpportunity.id.desc()).limit(6)).all()
+    current_scores = db.scalar(
+        select(func.count(PublicOpportunityEvaluation.id))
+        .join(PublicOpportunity, PublicOpportunity.id == PublicOpportunityEvaluation.public_opportunity_id)
+        .where(valid_evaluation, PublicOpportunity.id.not_in(duplicate_ids) if duplicate_ids else True)
+    ) or 0
+    failed_jobs = db.scalar(select(func.count(PublicOpportunityEvaluationJob.id)).where(
+        PublicOpportunityEvaluationJob.owner_user_id == owner,
+        PublicOpportunityEvaluationJob.status == "failed",
+        PublicOpportunityEvaluationJob.attempts >= 5,
+        PublicOpportunityEvaluationJob.public_opportunity_id.not_in(duplicate_ids) if duplicate_ids else True,
+    )) or 0
+
+    def summary_item(row: PublicOpportunity, evaluation: PublicOpportunityEvaluation | None = None) -> dict:
+        country = row.country or "Unknown"
+        if country == "Unknown" and re.search(r"(?i)(guadalajara|jalisco|,\s*mexico\b)", row.location or ""):
+            country = "Mexico"
+        status = {"open": "Open", "closed": "Closed", "active": "Open", "expired": "Closed"}.get((row.status or "unknown").casefold(), "Unknown")
         return {
-            "total_unique": len(private) + shared_count,
-            "private_unique": len(private),
-            "shared_unique": shared_count,
-            "by_country": dict(countries),
-            "by_category": dict(categories),
-            "guadalajara_zmg": zmg,
-            "public_verified_open": verified_open,
-            "public_unknown_status_or_evidence": unknown_status,
-            "favorites": favorite_count,
-            "recommendations_status": "ready" if recommendations_ready else "calculating",
-            "best_matches": [display(item) for item in best],
-            "recent": [display(item) for item in recent],
+            "id": -row.id, "program": row.title, "organization": row.company, "country": country,
+            "city": _city(row.location or "", country),
+            "program_type": "Research Internship" if row.category == "research" else "Fellowship" if row.category == "ai_fellowship" else "Industry Internship",
+            "status": status, "fit_score": evaluation.score if evaluation else None,
+            "eligibility_status": evaluation.eligibility_status if evaluation else "UNKNOWN",
+            "official_url": row.official_url, "created_at": _timestamp(row.imported_at),
         }
+
+    private_best = sorted(private, key=lambda item: (item.get("fit_score") if item.get("fit_score") is not None else -1, str(item.get("program") or "")), reverse=True)[:6]
+    public_best = [summary_item(row, evaluation) for row, evaluation in public_best_rows]
+    best = sorted([*private_best, *public_best], key=lambda item: (item.get("fit_score") if item.get("fit_score") is not None else -1, str(item.get("program") or "")), reverse=True)[:6]
+    recent = sorted([*private, *(summary_item(row) for row in public_recent_rows)], key=lambda item: str(item.get("created_at") or ""), reverse=True)[:6]
+    for item in private:
+        countries[_country_group(str(item.get("country") or ""), str(item.get("location") or ""))] += 1
+        kind = str(item.get("program_type") or "").casefold()
+        category_totals["Research" if "research" in kind else "Industry" if kind else "Other"] += 1
+    logger.info(
+        "scoring_stages operation=dashboard_catalog_summary public=%s current_evaluations=%s queued=%s duration_ms=%.1f",
+        shared_count, current_scores, queued["queued"], (time.perf_counter() - started) * 1000,
+    )
+    return {
+        "total_unique": len(private) + shared_count,
+        "private_unique": len(private), "shared_unique": shared_count,
+        "by_country": dict(countries), "by_category": dict(category_totals),
+        "guadalajara_zmg": zmg, "public_verified_open": verified_open,
+        "public_unknown_status_or_evidence": unknown_status, "favorites": favorite_count,
+        "recommendations_status": "ready" if current_scores == shared_count else "failed" if failed_jobs else "calculating",
+        "best_matches": best, "recent": recent,
+    }
 
 
 def page_for_owner(
@@ -656,20 +664,18 @@ def page_for_owner(
     page: int = 1,
     page_size: int = 24,
 ) -> dict:
-    """Filter one owner projection and return only the requested page."""
+    """Queue stale scoring durably, then filter/rank/page shared rows in SQL."""
     selected = filters or {}
-    items = _project_for_owner(
-        db,
-        owner,
-        existing_jobs if existing_jobs is not None else dashboard.list_opportunities(db, owner),
-        selected,
-        query,
-    )[0]
+    private = existing_jobs if existing_jobs is not None else dashboard.list_opportunities(db, owner)
+    profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == owner))
+    resume = db.scalar(select(ResumeProfile).where(ResumeProfile.user_id == owner))
+    expected_profile = profile_version(profile, resume)
+    enqueue_owner_evaluations(db, owner)
+
     normalize = _normalize_search
     terms = [term for term in normalize(query).strip().split() if term]
-    selected = filters or {}
-    filtered = []
-    for item in items:
+    private_filtered: list[dict] = []
+    for item in private:
         haystack = normalize(" ".join(str(value or "") for value in (
             item.get("program"), item.get("organization"), item.get("country"), item.get("city"), item.get("location"),
             *(item.get("research_areas") or []), item.get("lab"), item.get("professor"), item.get("description"),
@@ -694,9 +700,89 @@ def page_for_owner(
             if not matches:
                 break
         if matches:
-            filtered.append(item)
+            private_filtered.append(item)
 
-    def timestamp(item, field):
+    private_urls = {
+        dashboard.canonical_url(str(item.get("official_url") or ""))
+        for item in private if item.get("official_url")
+    }
+    public_urls = db.execute(select(PublicOpportunity.id, PublicOpportunity.official_url)).all()
+    duplicate_ids = [row_id for row_id, url in public_urls if dashboard.canonical_url(url) in private_urls]
+    statement = select(PublicOpportunity, PublicOpportunityTracking, PublicOpportunityEvaluation, PublicOpportunityEvaluationJob).outerjoin(
+        PublicOpportunityTracking,
+        and_(PublicOpportunityTracking.public_opportunity_id == PublicOpportunity.id,
+             PublicOpportunityTracking.owner_user_id == owner),
+    ).outerjoin(
+        PublicOpportunityEvaluation,
+        and_(PublicOpportunityEvaluation.public_opportunity_id == PublicOpportunity.id,
+             PublicOpportunityEvaluation.owner_user_id == owner,
+             PublicOpportunityEvaluation.profile_version == expected_profile,
+             PublicOpportunityEvaluation.algorithm_version == ALGORITHM_VERSION,
+             PublicOpportunityEvaluation.opportunity_version == PublicOpportunity.payload_hash,
+             or_(PublicOpportunityEvaluation.valid_until.is_(None), PublicOpportunityEvaluation.valid_until > datetime.now(timezone.utc))),
+    ).outerjoin(
+        PublicOpportunityEvaluationJob,
+        and_(PublicOpportunityEvaluationJob.public_opportunity_id == PublicOpportunity.id,
+             PublicOpportunityEvaluationJob.owner_user_id == owner),
+    )
+    for criteria in _public_filter_statement(selected)._where_criteria:
+        statement = statement.where(criteria)
+    if duplicate_ids:
+        statement = statement.where(PublicOpportunity.id.not_in(duplicate_ids))
+    search_predicate = _public_search_statement(db, owner, query)
+    if search_predicate is not None:
+        statement = statement.where(search_predicate)
+
+    for key, expected in selected.items():
+        if not expected or key in {"country", "program_type"}:
+            continue
+        detail = PublicOpportunityTracking.details[key]
+        if key == "favorite":
+            statement = statement.where(detail.as_boolean().is_(True))
+        elif key == "profile_eligibility":
+            statement = statement.where(PublicOpportunityEvaluation.eligibility_status == expected)
+        elif key in {"research_areas", "funding"}:
+            statement = statement.where(func.cast(detail, String).ilike(f'%"{expected}"%'))
+        elif key == "status":
+            public_status = case(
+                (func.lower(PublicOpportunity.status).in_(("open", "active")), "Open"),
+                (func.lower(PublicOpportunity.status).in_(("closed", "expired")), "Closed"),
+                else_="Unknown",
+            )
+            statement = statement.where(func.coalesce(detail.as_string(), public_status) == expected)
+        else:
+            statement = statement.where(detail.as_string() == expected)
+
+    count_statement = select(func.count()).select_from(statement.with_only_columns(PublicOpportunity.id).order_by(None).subquery())
+    public_total = db.scalar(count_statement) or 0
+    priority_value = func.coalesce(PublicOpportunityTracking.details["priority"].as_string(), "Medium")
+    if sort == "Deadline":
+        statement = statement.order_by(PublicOpportunity.deadline.is_(None), PublicOpportunity.deadline.asc(), PublicOpportunity.title.asc())
+    elif sort == "Priority":
+        priority_rank = case((priority_value == "Very High", 4), (priority_value == "High", 3), (priority_value == "Medium", 2), (priority_value == "Low", 1), else_=0)
+        statement = statement.order_by(priority_rank.desc(), PublicOpportunity.title.asc())
+    elif sort == "Recently Added":
+        statement = statement.order_by(PublicOpportunity.imported_at.desc(), PublicOpportunity.title.asc())
+    elif sort == "Recently Updated":
+        statement = statement.order_by(func.coalesce(PublicOpportunityTracking.updated_at, PublicOpportunity.imported_at).desc(), PublicOpportunity.title.asc())
+    elif sort == "Country":
+        statement = statement.order_by(PublicOpportunity.country.asc(), PublicOpportunity.title.asc())
+    elif sort == "University":
+        statement = statement.order_by(PublicOpportunity.company.asc(), PublicOpportunity.title.asc())
+    else:
+        statement = statement.order_by(PublicOpportunityEvaluation.score.desc().nulls_last(), PublicOpportunity.title.asc())
+
+    start = (page - 1) * page_size
+    candidate_limit = start + page_size + len(private_filtered)
+    rows = db.execute(statement.limit(candidate_limit)).all()
+    public_items = []
+    for row, tracking, evaluation_row, job_row in rows:
+        evaluation = evaluation_row.result if evaluation_row is not None else None
+        calculation_status = "failed" if evaluation is None and job_row is not None and job_row.status == "failed" and job_row.attempts >= 5 else "queued"
+        public_items.append(_as_dashboard_row(row, tracking, evaluation, calculation_status))
+    combined = [*private_filtered, *public_items]
+
+    def timestamp(item: dict, field: str) -> float:
         value = item.get(field)
         try:
             return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() if value else 0
@@ -704,23 +790,22 @@ def page_for_owner(
             return 0
 
     if sort == "Deadline":
-        filtered.sort(key=lambda item: (timestamp(item, "deadline_at") or timestamp(item, "deadline") or float("inf"), item.get("program", "")))
+        combined.sort(key=lambda item: (timestamp(item, "deadline_at") or timestamp(item, "deadline") or float("inf"), item.get("program", "")))
     elif sort == "Priority":
         priorities = ["Very High", "High", "Medium", "Low"]
-        filtered.sort(key=lambda item: (priorities.index(item.get("priority")) if item.get("priority") in priorities else -1, item.get("program", "")))
+        combined.sort(key=lambda item: (-(priorities.index(item.get("priority")) if item.get("priority") in priorities else -1), item.get("program", "")))
     elif sort == "Recently Added":
-        filtered.sort(key=lambda item: (-timestamp(item, "created_at"), item.get("program", "")))
+        combined.sort(key=lambda item: (-timestamp(item, "created_at"), item.get("program", "")))
     elif sort == "Recently Updated":
-        filtered.sort(key=lambda item: (-timestamp(item, "updated_at"), item.get("program", "")))
+        combined.sort(key=lambda item: (-timestamp(item, "updated_at"), item.get("program", "")))
     elif sort == "Country":
-        filtered.sort(key=lambda item: (str(item.get("country") or "").casefold(), item.get("program", "")))
+        combined.sort(key=lambda item: (str(item.get("country") or "").casefold(), item.get("program", "")))
     elif sort == "University":
-        filtered.sort(key=lambda item: (str(item.get("organization") or "").casefold(), item.get("program", "")))
+        combined.sort(key=lambda item: (str(item.get("organization") or "").casefold(), item.get("program", "")))
     else:
-        filtered.sort(key=lambda item: (-(item.get("fit_score") if item.get("fit_score") is not None else -1), item.get("program", "")))
-    total = len(filtered)
-    start = (page - 1) * page_size
-    return {"items": filtered[start:start + page_size], "total": total, "page": page, "page_size": page_size}
+        combined.sort(key=lambda item: (-(item.get("fit_score") if item.get("fit_score") is not None else -1), item.get("program", "")))
+    total = len(private_filtered) + public_total
+    return {"items": combined[start:start + page_size], "total": total, "page": page, "page_size": page_size}
 
 
 def _normalize_search(value: str) -> str:
@@ -764,9 +849,24 @@ def find_public_duplicate(db: Session, value: OpportunityInput) -> PublicOpportu
 
 
 def project_for_owner(db: Session, owner: str, row: PublicOpportunity, record: PublicOpportunityTracking | None) -> dict:
+    enqueue_owner_evaluations(db, owner)
     profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == owner))
     resume = db.scalar(select(ResumeProfile).where(ResumeProfile.user_id == owner))
-    return _as_dashboard_row(row, record, profile, resume)
+    expected_profile = profile_version(profile, resume)
+    evaluation = db.scalar(select(PublicOpportunityEvaluation).where(
+        PublicOpportunityEvaluation.owner_user_id == owner,
+        PublicOpportunityEvaluation.public_opportunity_id == row.id,
+        PublicOpportunityEvaluation.profile_version == expected_profile,
+        PublicOpportunityEvaluation.opportunity_version == row.payload_hash,
+        PublicOpportunityEvaluation.algorithm_version == ALGORITHM_VERSION,
+        or_(PublicOpportunityEvaluation.valid_until.is_(None), PublicOpportunityEvaluation.valid_until > datetime.now(timezone.utc)),
+    ))
+    job = db.scalar(select(PublicOpportunityEvaluationJob).where(
+        PublicOpportunityEvaluationJob.owner_user_id == owner,
+        PublicOpportunityEvaluationJob.public_opportunity_id == row.id,
+    ))
+    failed = evaluation is None and job is not None and job.status == "failed" and job.attempts >= 5
+    return _as_dashboard_row(row, record, evaluation.result if evaluation is not None else None, "failed" if failed else "queued")
 
 
 def update_assessment(db: Session, owner: str, row: PublicOpportunity, value: OpportunityInput) -> dict:

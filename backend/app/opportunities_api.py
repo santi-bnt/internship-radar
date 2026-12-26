@@ -35,7 +35,9 @@ def initial_collection(owner: Owner, db: Database):
 @router.get("")
 def opportunities(owner: Owner, db: Database):
     personal = dashboard.list_opportunities(db, owner)
-    return shared_opportunities.list_for_owner(db, owner, personal)
+    result = shared_opportunities.list_for_owner(db, owner, personal)
+    db.commit()
+    return result
 
 
 @router.post("")
@@ -83,10 +85,12 @@ def opportunity_page(
         "priority": priority,
         "favorite": "yes" if favorite else "",
     }
-    return shared_opportunities.page_for_owner(
+    result = shared_opportunities.page_for_owner(
         db, owner, existing_jobs=personal, query=q, filters=filters,
         sort=sort, page=page, page_size=page_size,
     )
+    db.commit()
+    return result
 
 
 @router.post("/discover")
@@ -118,7 +122,9 @@ async def discover(value: DiscoveryQuery, owner: Owner, db: Database):
 def opportunity(job_id: int, owner: Owner, db: Database):
     shared = shared_opportunities.get_for_owner(db, owner, job_id)
     if shared:
-        return shared_opportunities.project_for_owner(db, owner, *shared)
+        result = shared_opportunities.project_for_owner(db, owner, *shared)
+        db.commit()
+        return result
     return dashboard.snapshot(db, owned(db, owner, job_id))
 
 
