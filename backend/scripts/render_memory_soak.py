@@ -55,6 +55,14 @@ def safe_database_guard() -> None:
         raise RuntimeError("Refusing destructive fixture setup: DATABASE_URL must point to local disposable PostgreSQL.")
 
 
+def reset_database_schema() -> None:
+    """Reset only the guarded disposable PostgreSQL schema between scales."""
+    safe_database_guard()
+    with engine.begin() as connection:
+        connection.exec_driver_sql("DROP SCHEMA public CASCADE")
+        connection.exec_driver_sql("CREATE SCHEMA public")
+
+
 def synthetic_profile(owner: str, *, skills: list[str]) -> tuple[UserProfile, ResumeProfile]:
     evidence_label = "Relevant Skills" if skills else "No Recorded Skills"
     profile = UserProfile(
@@ -163,8 +171,7 @@ def synthetic_kospie_profile() -> tuple[UserProfile, ResumeProfile]:
 
 
 def seed_database(size: int) -> dict[str, int]:
-    safe_database_guard()
-    Base.metadata.drop_all(engine)
+    reset_database_schema()
     Base.metadata.create_all(engine)
     mexico = round(size * 44 / 1412)
     united_states = round(size * 356 / 1412)

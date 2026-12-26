@@ -257,6 +257,35 @@ def test_synthetic_best_resume_passes_strict_validation_and_pdf_pipeline(monkeyp
     assert "documented" not in content.summary.lower()
 
 
+def test_scale_reset_drops_only_the_guarded_postgres_schema_with_cascade(monkeypatch):
+    from types import SimpleNamespace
+
+    statements = []
+
+    class FakeConnection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def exec_driver_sql(self, statement):
+            statements.append(statement)
+
+    class FakeEngine:
+        dialect = SimpleNamespace(name="postgresql")
+
+        def begin(self):
+            return FakeConnection()
+
+    monkeypatch.setattr(soak, "engine", FakeEngine())
+    monkeypatch.setattr(soak, "safe_database_guard", lambda: None)
+
+    soak.reset_database_schema()
+
+    assert statements == ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"]
+
+
 def test_synthetic_kospie_profile_satisfies_existing_validation_and_rejects_missing_location():
     from types import SimpleNamespace
 
