@@ -101,6 +101,27 @@ def synthetic_profile(owner: str, *, skills: list[str]) -> tuple[UserProfile, Re
     return profile, resume
 
 
+def synthetic_resume_studio_projects() -> list[dict]:
+    return [
+        {
+            "name": "Synthetic Embedded Control System",
+            "technologies": ["Python", "C++", "Robotics", "Control Systems"],
+            "bullets": [
+                "Implemented a synthetic controller that integrated simulated sensors and actuators through bounded interfaces and repeatable state transitions.",
+                "Validated control behavior with deterministic tests, recorded measurements, and automated checks across multiple simulated operating conditions.",
+            ],
+        },
+        {
+            "name": "Synthetic Telemetry Gateway",
+            "technologies": ["Python", "C++", "Robotics"],
+            "bullets": [
+                "Built a synthetic message router connecting controller records, sensor samples, and application services through documented interfaces.",
+                "Tested serial framing, malformed input recovery, and stable message delivery with isolated benchmark data and repeatable test runs.",
+            ],
+        },
+    ]
+
+
 def synthetic_kospie_profile() -> tuple[UserProfile, ResumeProfile]:
     skills = ["FreeRTOS", "Microcontrollers", "Robotics", "Python", "C++", "Verilog", "FPGA", "UART"]
     profile, resume = synthetic_profile(OWNER_KOSPIE, skills=skills)
@@ -181,6 +202,12 @@ def seed_database(size: int) -> dict[str, int]:
             payload_hash=f"{index:064x}",
         ))
     profile_a, resume_a = synthetic_profile(OWNER_A, skills=["Python", "C++", "Robotics", "Control Systems"])
+    resume_studio_projects = synthetic_resume_studio_projects()
+    resume_a.projects_json = resume_studio_projects
+    profile_a.projects = [
+        {"name": item["name"], "details": "Isolated synthetic project evidence."}
+        for item in resume_studio_projects
+    ]
     profile_b, resume_b = synthetic_profile(OWNER_B, skills=["Music History"])
     profile_kospie, resume_kospie = synthetic_kospie_profile()
     from sqlalchemy.orm import Session

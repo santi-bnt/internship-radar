@@ -215,6 +215,18 @@ def test_soak_failure_messages_redact_secrets_and_email_addresses():
     assert "password" not in message
 
 
+def test_synthetic_resume_studio_fixture_has_two_generatable_projects():
+    from app.services.resume_studio import analyze_studio_profile
+
+    _candidate, resume = soak.synthetic_profile(
+        soak.OWNER_A, skills=["Python", "C++", "Robotics", "Control Systems"]
+    )
+    resume.projects_json = soak.synthetic_resume_studio_projects()
+    analysis = analyze_studio_profile(resume, "general")
+    assert analysis["can_generate"] is True
+    assert sum(project["selected"] for project in analysis["projects"]) >= 2
+
+
 def test_synthetic_kospie_profile_satisfies_existing_validation_and_rejects_missing_location():
     from types import SimpleNamespace
 
