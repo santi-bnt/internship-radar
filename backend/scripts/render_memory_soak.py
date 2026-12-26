@@ -914,15 +914,33 @@ def main() -> int:
         persisted_scores = report["scale"][-1]["profile_scores"]
         score_query = "/api/opportunities/page?q=Robotics%20Embedded%20Internship&page_size=1"
         after_restart = []
+        observed_scores = []
         with httpx.Client() as client:
             for email, owner in ((EMAIL_A, OWNER_A), (EMAIL_B, OWNER_B)):
                 response, _ = request(client, score_query, identity_headers(email, owner), report=report)
                 items = response.json().get("items", []) if response.status_code == 200 else []
+                observed_scores.append({
+                    "status": response.status_code,
+                    "ids": [item.get("id") for item in items[:3]],
+                    "scores": [item.get("fit_score") for item in items[:3]],
+                })
                 if len(items) != 1 or items[0].get("id") != persisted_scores["same_opportunity_id"]:
-                    raise RuntimeError("Profile-specific score identity did not persist across backend restart.")
+                    report["restart_score_check"] = {
+                        "expected_opportunity_id": persisted_scores["same_opportunity_id"],
+                        "observed": observed_scores,
+                    }
+                    persist_report(report)
+                    raise RuntimeError(
+                        f"Profile-specific score identity did not persist across backend restart: {report['restart_score_check']}."
+                    )
                 after_restart.append(items[0].get("fit_score"))
         if after_restart != [persisted_scores["owner_a"], persisted_scores["owner_b"]]:
-            raise RuntimeError("Persisted profile-specific scores changed after backend restart.")
+            report["restart_score_check"] = {
+                "expected_scores": [persisted_scores["owner_a"], persisted_scores["owner_b"]],
+                "observed": observed_scores,
+            }
+            persist_report(report)
+            raise RuntimeError(f"Persisted profile-specific scores changed after backend restart: {report['restart_score_check']}.")
         report["restart"] = {"status": "passed", "cold_summary_ms": round(elapsed * 1000, 1), "memory_mib": round(memory_mib(), 1)}
         report["restart"]["persistent_scores"] = "passed"
         capture_container_diagnostics(report, "before_cleanup")
