@@ -222,6 +222,49 @@ def test_soak_workflow_exposes_manual_smoke_without_schedules():
     assert inputs["test_mode"]["default"] == "smoke"
 
 
+def test_smoke_mode_skips_scale_expansion_and_sustained_soak(monkeypatch):
+    class Response:
+        status_code = 200
+        headers = {"x-request-id": "synthetic-restart"}
+
+        @staticmethod
+        def json():
+            return {"opportunity_catalog": {"total_unique": 1412}}
+
+    seeded_sizes = []
+
+    def seed(size):
+        seeded_sizes.append(size)
+        return {"total": size}
+
+    def check_scale(size, _expected, report):
+        report["scale"].append({"size": size, "endpoints": {"all_smoke_probes": "passed"}})
+
+    monkeypatch.setattr(soak, "seed_database", seed)
+    monkeypatch.setattr(soak, "start_backend", lambda _image, report=None: None)
+    monkeypatch.setattr(soak, "check_scale", check_scale)
+    monkeypatch.setattr(soak, "capture_container_diagnostics", lambda *_args: None)
+    monkeypatch.setattr(soak, "record_last_measurement", lambda _report: None)
+    monkeypatch.setattr(soak, "run", lambda *_args, **_kwargs: "")
+    monkeypatch.setattr(soak, "request", lambda *_args, **_kwargs: (Response(), 0.01))
+    monkeypatch.setattr(soak, "memory_mib", lambda: 110.0)
+
+    with TemporaryDirectory(prefix="ir-memory-smoke-") as directory:
+        report_path = Path(directory) / "memory-soak-results.json"
+        monkeypatch.setattr(sys, "argv", [
+            "render_memory_soak.py", "--image", "synthetic-test-image", "--mode", "smoke",
+            "--sizes", "1412,5000,10000", "--soak-minutes", "30", "--report", str(report_path),
+        ])
+
+        assert soak.main() == 0
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+
+    assert seeded_sizes == [1412]
+    assert report["status"] == "passed"
+    assert report["smoke"] == {"status": "passed", "size": 1412}
+    assert "soak" not in report
+
+
 def test_container_diagnostics_keep_only_allowlisted_sanitized_sql_telemetry(monkeypatch):
     memory = {
         "rss_bytes": 104857600,
