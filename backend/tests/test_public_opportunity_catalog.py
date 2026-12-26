@@ -17,7 +17,11 @@ from app.models import (
 )
 from app.schemas.opportunities import OpportunityInput
 from app.services import shared_opportunities
-from app.services.public_opportunity_evaluations import enqueue_owner_evaluations, process_evaluation_batch
+from app.services.public_opportunity_evaluations import (
+    enqueue_owner_evaluations,
+    next_valid_until,
+    process_evaluation_batch,
+)
 from app.services.public_opportunity_catalog import (
     PUBLIC_FIELDS,
     export_public_opportunities,
@@ -636,6 +640,35 @@ def test_profile_version_hash_covers_resume_skill_and_project_evidence(engine):
     resume.projects_json = [{"name": "Robotics project", "technologies": ["Robotics"]}]
     second = profile_version(profile, resume)
     assert first != second
+
+
+def test_evaluation_expiry_covers_freshness_verification_and_deadline_transitions():
+    now = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
+
+    freshness = SimpleNamespace(
+        imported_at=None,
+        evidence_checked_at=None,
+        posted_date=date(2026, 12, 19),
+        deadline=None,
+    )
+    expected_transition = datetime(2026, 12, 27, 0, 0, 0, 1, tzinfo=timezone.utc)
+    assert next_valid_until(freshness, now) == expected_transition
+
+    verification = SimpleNamespace(
+        imported_at=None,
+        evidence_checked_at=now - timedelta(hours=23),
+        posted_date=None,
+        deadline=None,
+    )
+    assert next_valid_until(verification, now) == now + timedelta(hours=1, microseconds=1)
+
+    deadline = SimpleNamespace(
+        imported_at=None,
+        evidence_checked_at=None,
+        posted_date=None,
+        deadline=date(2026, 12, 26),
+    )
+    assert next_valid_until(deadline, now) == expected_transition
 
 
 def test_persistent_evaluation_schema_is_owner_unique_and_additive(engine):
