@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+import time
+import unicodedata
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -22,7 +24,8 @@ from app.services.special_program_eligibility import (
     extract_special_program_signals,
 )
 from app.services.normalization import clean_text, normalized_token
-from app.services.resume_skills import build_verified_skill_registry, canonicalize_skill, _occurrences
+from app.services.memory_metrics import record_scoring_stage
+from app.services.resume_skills import _aliases_for, build_verified_skill_registry, canonicalize_skill
 
 
 SKILL_ALIASES = {
@@ -135,7 +138,26 @@ def _profile_skills(profile: Any) -> set[str]:
 
 
 def _has_profile_skill(skill: str, aliases: tuple[str, ...], skills: set[str]) -> bool:
-    return canonicalize_skill(skill).casefold() in {item.casefold() for item in skills}
+    return canonicalize_skill(skill).casefold() in skills
+
+
+def _occurrence_patterns(skill: str) -> tuple[re.Pattern[str], ...]:
+    return tuple(
+        re.compile(rf"(?<![a-z0-9+#]){re.escape(alias.lower())}(?![a-z0-9+#])")
+        for alias in _aliases_for(skill)
+    )
+
+
+_SKILL_OCCURRENCE_PATTERNS = {
+    skill: _occurrence_patterns(skill) for skill in SKILL_ALIASES
+}
+
+
+def _normalized_occurrences(skill: str, normalized: str) -> int:
+    return sum(
+        sum(1 for _match in pattern.finditer(normalized))
+        for pattern in _SKILL_OCCURRENCE_PATTERNS[skill]
+    )
 
 
 def _skill_matches(job: Any, profile: Any) -> tuple[list[str], list[str], list[str], float]:
@@ -151,19 +173,22 @@ def _skill_matches(job: Any, profile: Any) -> tuple[list[str], list[str], list[s
             ]
         )
     )
-    profile_skills = _profile_skills(profile)
+    profile_skills = {item.casefold() for item in _profile_skills(profile)}
+    normalized_body = unicodedata.normalize("NFKC", body).lower()
+    normalized_required = unicodedata.normalize("NFKC", required).lower()
+    normalized_preferred = unicodedata.normalize("NFKC", preferred).lower()
     matched: list[str] = []
     missing_required: list[str] = []
     missing_preferred: list[str] = []
     points = 18.0
 
     for skill, aliases in SKILL_ALIASES.items():
-        appears = _occurrences(skill, body) > 0
+        appears = _normalized_occurrences(skill, normalized_body) > 0
         if not appears:
             continue
         has_skill = _has_profile_skill(skill, aliases, profile_skills)
-        is_required = _occurrences(skill, required) > 0
-        is_preferred = _occurrences(skill, preferred) > 0
+        is_required = _normalized_occurrences(skill, normalized_required) > 0
+        is_preferred = _normalized_occurrences(skill, normalized_preferred) > 0
         if has_skill:
             matched.append(skill)
             points += 11 if is_required else 7 if is_preferred else 6
@@ -271,6 +296,8 @@ def _freshness(job: Any) -> float:
 
 
 def analyze_job(job: Any, profile: Any, verified_profile: Any | None = None) -> AnalysisResult:
+    total_started = time.perf_counter()
+    stage_started = total_started
     title = clean_text(value(job, "title", ""))
     country = clean_text(value(job, "country", ""))
     location = clean_text(value(job, "location", ""))
@@ -286,6 +313,10 @@ def analyze_job(job: Any, profile: Any, verified_profile: Any | None = None) -> 
             ]
         )
     )
+    normalization_ms = (time.perf_counter() - stage_started) * 1000
+    record_scoring_stage("normalization", normalization_ms)
+
+    stage_started = time.perf_counter()
     signals = extract_job_eligibility_signals(job)
     eligibility_decision = evaluate_work_eligibility(signals, profile)
     degree_requirements = extract_degree_requirements(job)
@@ -295,7 +326,13 @@ def analyze_job(job: Any, profile: Any, verified_profile: Any | None = None) -> 
         special_program_signals,
         profile,
     )
+    eligibility_ms = (time.perf_counter() - stage_started) * 1000
+    record_scoring_stage("eligibility", eligibility_ms)
+
+    stage_started = time.perf_counter()
     matched, missing_required, missing_preferred, technical = _skill_matches(job, verified_profile or profile)
+    skills_ms = (time.perf_counter() - stage_started) * 1000
+    record_scoring_stage("skills", skills_ms)
     blockers = [reason for pattern, reason in HARD_BLOCKERS if re.search(pattern, full_text, re.IGNORECASE)]
     university_status, university_blocker = university_eligibility(full_text)
     if university_blocker:
@@ -402,7 +439,10 @@ def analyze_job(job: Any, profile: Any, verified_profile: Any | None = None) -> 
     ):
         risks.append("Canadian work permit or sponsorship is not confirmed for this role.")
 
+    stage_started = time.perf_counter()
     freshness_score = _freshness(job)
+    freshness_ms = (time.perf_counter() - stage_started) * 1000
+    record_scoring_stage("freshness", freshness_ms)
     recycled, recycled_reason = detect_recycled_posting(job)
     if recycled:
         risks.append(recycled_reason or "The posting may have been recycled.")
@@ -517,6 +557,9 @@ def analyze_job(job: Any, profile: Any, verified_profile: Any | None = None) -> 
         "Base score uses the configured 45/20/15/10/5/5 weighting.",
         f"Effective score {overall} after the {remote_bonus:.0f}-point eligible-remote/logistics bonus.",
     ]
+    total_ms = (time.perf_counter() - total_started) * 1000
+    decision_ms = max(0.0, total_ms - normalization_ms - eligibility_ms - skills_ms - freshness_ms)
+    record_scoring_stage("decision_and_result", decision_ms)
     return AnalysisResult(
         technical_score=round(technical, 1),
         academic_score=round(academic_score, 1),

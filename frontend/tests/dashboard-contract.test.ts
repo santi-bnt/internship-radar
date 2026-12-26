@@ -18,6 +18,7 @@ const summary = {
   public_verified_open: 20,
   public_unknown_status_or_evidence: 100,
   favorites: 0,
+  recommendations_status: "calculating",
   best_matches: [{ id: -1, program: "Research role", organization: "University", official_url: "https://example.org/role" }],
   recent: [],
 };
@@ -37,6 +38,7 @@ describe("dashboard response contracts", () => {
     );
     expect(isStatsResponse(legacyStats)).toBe(false);
     expect(isStatsResponse({ ...stats, opportunity_catalog: { ...summary, total_unique: "1412" } })).toBe(false);
+    expect(isStatsResponse({ ...stats, opportunity_catalog: { ...summary, recommendations_status: "failed" } })).toBe(false);
   });
 
   it("accepts a bounded page shape and rejects malformed rows container", () => {

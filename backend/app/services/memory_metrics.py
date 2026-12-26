@@ -12,6 +12,9 @@ from typing import Iterator
 
 logger = logging.getLogger("internship_radar.memory")
 _request_id: contextvars.ContextVar[str] = contextvars.ContextVar("request_id", default="-")
+_scoring_stages: contextvars.ContextVar[dict[str, list[float]] | None] = contextvars.ContextVar(
+    "scoring_stages", default=None
+)
 _lock = threading.Lock()
 _active_requests = 0
 _sql_counts: dict[str, int] = {}
@@ -20,6 +23,35 @@ _sql_counts: dict[str, int] = {}
 @dataclass
 class OperationMeasurement:
     records_processed: int = 0
+
+
+@contextmanager
+def scoring_stage_scope(operation: str) -> Iterator[dict[str, list[float]]]:
+    """Aggregate bounded, non-content scoring timings for one operation."""
+    stages: dict[str, list[float]] = {}
+    token = _scoring_stages.set(stages)
+    try:
+        yield stages
+    finally:
+        _scoring_stages.reset(token)
+        if stages:
+            fields = " ".join(
+                f"{name}_calls={int(values[0])} {name}_ms={values[1]:.1f}"
+                for name, values in sorted(stages.items())
+            )
+            logger.info(
+                "scoring_stages request_id=%s operation=%s %s",
+                current_request_id(), operation, fields,
+            )
+
+
+def record_scoring_stage(name: str, duration_ms: float = 0.0) -> None:
+    stages = _scoring_stages.get()
+    if stages is None or not name.replace("_", "").isalnum():
+        return
+    values = stages.setdefault(name, [0.0, 0.0])
+    values[0] += 1
+    values[1] += max(0.0, duration_ms)
 
 
 def bind_request_id(value: str):

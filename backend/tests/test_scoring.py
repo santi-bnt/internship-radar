@@ -1,7 +1,8 @@
 from copy import deepcopy
+import unicodedata
 
-from app.services.scoring import analyze_job
-from app.services.scoring import _skill_matches
+from app.services.scoring import _normalized_occurrences, _skill_matches, analyze_job
+from app.services.resume_skills import _occurrences as reference_occurrences
 
 
 def test_java_is_not_inferred_from_verified_c_cpp_python():
@@ -12,6 +13,18 @@ def test_java_is_not_inferred_from_verified_c_cpp_python():
     assert "java" not in matched
     assert "java" in missing
     assert "c++" in matched and "python" in matched
+
+
+def test_precompiled_skill_occurrence_scan_preserves_existing_boundaries():
+    samples = (
+        "C++ is used with embedded C, but C# is separate.",
+        "Python and PYTHON; JavaScript, TypeScript, and Node.js.",
+        "A microcontroller/MCU project with bare-metal firmware.",
+    )
+    for text in samples:
+        normalized = unicodedata.normalize("NFKC", text).lower()
+        for skill in ("c", "c++", "python", "javascript", "embedded systems"):
+            assert _normalized_occurrences(skill, normalized) == reference_occurrences(skill, text)
 
 
 def test_citizenship_requirement_is_not_eligible(profile, base_job):

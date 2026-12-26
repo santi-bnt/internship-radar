@@ -365,6 +365,7 @@ def test_existing_opportunities_projection_filters_all_44_mexico_catalog_rows(en
 
 
 def test_unified_dashboard_summary_handles_full_catalog_without_n_plus_one(monkeypatch):
+    monkeypatch.setattr(shared_opportunities, "_schedule_owner_recommendation_warm", lambda _owner: None)
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
     now = datetime.now(timezone.utc)
@@ -422,13 +423,16 @@ def test_unified_dashboard_summary_handles_full_catalog_without_n_plus_one(monke
     assert first["public_unknown_status_or_evidence"] == 1212
     assert first["by_category"]["Research"] + first["by_category"]["Industry"] == 1412
     assert second["total_unique"] == first["total_unique"]
-    assert calls == 1412
+    assert first["recommendations_status"] == "calculating"
+    assert second["recommendations_status"] == "calculating"
+    assert calls == 0
     assert first_selects <= 8
     assert selects - first_selects <= 8
 
 
 @pytest.mark.parametrize("size", [1412, 5000, 10000])
 def test_large_catalog_projection_reuses_owner_score_cache(size, monkeypatch):
+    monkeypatch.setattr(shared_opportunities, "_schedule_owner_recommendation_warm", lambda _owner: None)
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
     owner = f"cache-regression-{size}"
@@ -465,10 +469,15 @@ def test_large_catalog_projection_reuses_owner_score_cache(size, monkeypatch):
             summary = shared_opportunities.summary_for_owner(db, owner)
             summary_selects = selects
             assert summary["total_unique"] == size
-            assert calls == size
+            assert summary["recommendations_status"] == "calculating"
+            assert calls == 0
             page = shared_opportunities.page_for_owner(db, owner, filters={"country": "Mexico"}, page_size=24)
             page_selects = selects - summary_selects
             assert page["total"] == size and len(page["items"]) == 24
+            assert calls == size
+            warm_page = shared_opportunities.page_for_owner(db, owner, filters={"country": "Mexico"}, page_size=24)
+            assert warm_page["total"] == page["total"]
+            assert [item["id"] for item in warm_page["items"]] == [item["id"] for item in page["items"]]
             assert calls == size
             assert summary_selects <= 8 and page_selects <= 8
     finally:
@@ -478,6 +487,73 @@ def test_large_catalog_projection_reuses_owner_score_cache(size, monkeypatch):
             for key in list(shared_opportunities._EVALUATION_CACHE):
                 if key[0] == owner:
                     del shared_opportunities._EVALUATION_CACHE[key]
+
+
+def test_public_search_predicate_is_ascii_narrowing_with_unicode_and_tracking_fallbacks():
+    from sqlalchemy.dialects import postgresql
+
+    db = SimpleNamespace(bind=SimpleNamespace(dialect=postgresql.dialect()))
+    predicate = shared_opportunities._public_search_statement(db, "synthetic-owner", "robotics embedded")
+    compiled = str(predicate.compile(dialect=postgresql.dialect()))
+    assert "ILIKE" in compiled
+    assert "octet_length" in compiled
+    assert "public_opportunity_tracking" in compiled
+    assert "synthetic-owner" in str(predicate.compile(dialect=postgresql.dialect()).params.values())
+    assert shared_opportunities._public_search_statement(db, "synthetic-owner", "guadalajara 東京") is None
+
+
+def test_dashboard_recommendations_match_opportunities_ranking_when_cache_is_ready(monkeypatch):
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    owner = "dashboard-ranking-consistency"
+    profile = UserProfile(
+        owner_user_id=owner,
+        full_name="Synthetic Candidate",
+        degree="B.S. Engineering",
+        university="Synthetic University",
+        graduation_year=2028,
+        gpa=3.7,
+        nationality="Mexico",
+        skills=["Python", "Robotics"],
+        projects=[{"name": "Robotics project", "details": "Python and robotics"}],
+        preferred_roles=["Robotics Intern"],
+    )
+    with Session(engine) as db:
+        db.add(profile)
+        db.add_all([
+            PublicOpportunity(
+                source_key="dashboard-ranking", external_key=f"ranking-{index}",
+                company="Synthetic Lab", title=title,
+                description=description, location="Austin, United States", country="United States",
+                category="job", official_url=f"https://example.org/ranking/{index}",
+                status="unknown", evidence_source="", evidence_url=f"https://example.org/evidence/{index}",
+                payload_hash=f"{index + 1:064x}",
+            )
+            for index, (title, description) in enumerate((
+                ("Robotics internship", "Python and robotics required"),
+                ("Research assistant", "Archival history and music studies"),
+            ))
+        ])
+        db.commit()
+
+    try:
+        with Session(engine) as db:
+            profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == owner))
+            rows = db.scalars(select(PublicOpportunity).order_by(PublicOpportunity.id)).all()
+            for row in rows:
+                shared_opportunities._cached_profile_evaluation(owner, row, profile, None)
+            summary = shared_opportunities.summary_for_owner(db, owner)
+            page = shared_opportunities.page_for_owner(db, owner, page_size=24)
+            assert summary["recommendations_status"] == "ready"
+            assert [item["id"] for item in summary["best_matches"]] == [item["id"] for item in page["items"]]
+            assert summary["total_unique"] == page["total"] == 2
+    finally:
+        with shared_opportunities._EVALUATION_CACHE_LOCK:
+            for key in list(shared_opportunities._EVALUATION_CACHE):
+                if key[0] == owner:
+                    del shared_opportunities._EVALUATION_CACHE[key]
+            shared_opportunities._OWNER_EVALUATION_VERSION.pop(owner, None)
+        engine.dispose()
 
 
 def test_profile_evaluation_cache_evicts_old_entries_to_stay_bounded(monkeypatch):
