@@ -479,6 +479,41 @@ def test_public_search_predicate_is_ascii_narrowing_with_unicode_and_tracking_fa
     assert shared_opportunities._public_search_statement(db, "synthetic-owner", "guadalajara 東京") is None
 
 
+def test_public_search_does_not_return_unmatched_rows_just_because_owner_tracks_them(engine):
+    owner = "search-tracking-owner"
+    with Session(engine) as db:
+        tracked = PublicOpportunity(
+            source_key="search-regression", external_key="tracked",
+            company="Synthetic Company", title="Robotics Embedded Internship",
+            description="Robotics firmware role", location="Guadalajara, Mexico", country="Mexico",
+            category="research", official_url="https://example.org/search/tracked",
+            status="unknown", evidence_source="", evidence_url="", payload_hash="a" * 64,
+        )
+        matched = PublicOpportunity(
+            source_key="search-regression", external_key="matched",
+            company="Synthetic Company", title="Unique Incremental Firmware Internship",
+            description="Embedded systems research role", location="Guadalajara, Mexico", country="Mexico",
+            category="research", official_url="https://example.org/search/matched",
+            status="unknown", evidence_source="", evidence_url="", payload_hash="b" * 64,
+        )
+        db.add_all([tracked, matched])
+        db.flush()
+        db.add(PublicOpportunityTracking(
+            owner_user_id=owner,
+            public_opportunity_id=tracked.id,
+            details={"favorite": True, "notes": "private note that does not match the query"},
+        ))
+        db.commit()
+        matched_id = matched.id
+
+        result = shared_opportunities.page_for_owner(
+            db, owner, query="Unique Incremental Firmware Internship", page_size=5,
+        )
+
+    assert result["total"] == 1
+    assert [item["id"] for item in result["items"]] == [-matched_id]
+
+
 def test_dashboard_recommendations_match_opportunities_ranking_from_persisted_evaluations(engine):
     owner = "dashboard-ranking-consistency"
     profile = UserProfile(
