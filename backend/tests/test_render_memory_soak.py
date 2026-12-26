@@ -479,6 +479,7 @@ def test_smoke_mode_skips_scale_expansion_and_sustained_soak(monkeypatch):
             "size": size,
             "endpoints": {"all_smoke_probes": "passed"},
             "profile_scores": {"same_opportunity_id": -1, "owner_a": 67, "owner_b": 59},
+            "score_persistence_snapshot": {"opportunity_id": -1, "owner_a": 67, "owner_b": 59},
         })
 
     def request_stub(_client, path, headers, **_kwargs):
@@ -647,6 +648,7 @@ def test_full_benchmark_flow_handles_all_simulated_http_responses(monkeypatch, c
     profile_scores = report["scale"][0]["profile_scores"]
     assert profile_scores["same_opportunity_id"] == -1
     assert profile_scores["owner_a"] == 67 and profile_scores["owner_b"] == 59
+    assert report["scale"][0]["score_persistence_snapshot"]["opportunity_id"] == -1
     assert report["soak"]["cycles"] == 2
     assert report["restart"]["status"] == "passed"
     assert report["restart"]["persistent_scores"] == "passed"

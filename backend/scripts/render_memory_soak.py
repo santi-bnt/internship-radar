@@ -674,6 +674,23 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
             "owner_a_cold_or_warm_latency_ms": round(first_elapsed * 1000, 1),
             "owner_b_cold_or_warm_latency_ms": round(second_elapsed * 1000, 1),
         }
+        persistence_query = (
+            f"/api/opportunities/page?q=Synthetic%20Opportunity%20{size - 1}&page_size=1"
+        )
+        score_snapshots = []
+        for email, owner in ((EMAIL_A, OWNER_A), (EMAIL_B, OWNER_B)):
+            response, _ = request(client, persistence_query, identity_headers(email, owner), report=report)
+            items = response.json().get("items", []) if response.status_code == 200 else []
+            if len(items) != 1 or items[0].get("fit_score") is None:
+                raise RuntimeError("Persisted score snapshot opportunity was not available for both profiles.")
+            score_snapshots.append({"id": items[0]["id"], "score": items[0]["fit_score"]})
+        if score_snapshots[0]["id"] != score_snapshots[1]["id"]:
+            raise RuntimeError("Score persistence snapshot did not select one shared opportunity for both profiles.")
+        results["score_persistence_snapshot"] = {
+            "opportunity_id": score_snapshots[0]["id"],
+            "owner_a": score_snapshots[0]["score"],
+            "owner_b": score_snapshots[1]["score"],
+        }
         if size == 10000:
             from sqlalchemy.orm import Session
 
@@ -911,8 +928,8 @@ def main() -> int:
         expected_final_size = sizes[-1] + (1 if sizes[-1] == 10000 else 0)
         if restarted.status_code != 200 or restarted.json()["opportunity_catalog"]["total_unique"] != expected_final_size:
             raise RuntimeError("Persistent PostgreSQL catalog did not survive full backend restart.")
-        persisted_scores = report["scale"][-1]["profile_scores"]
-        score_query = "/api/opportunities/page?q=Robotics%20Embedded%20Internship&page_size=1"
+        persisted_scores = report["scale"][-1]["score_persistence_snapshot"]
+        score_query = f"/api/opportunities/page?q=Synthetic%20Opportunity%20{sizes[-1] - 1}&page_size=1"
         after_restart = []
         observed_scores = []
         with httpx.Client() as client:
@@ -924,9 +941,9 @@ def main() -> int:
                     "ids": [item.get("id") for item in items[:3]],
                     "scores": [item.get("fit_score") for item in items[:3]],
                 })
-                if len(items) != 1 or items[0].get("id") != persisted_scores["same_opportunity_id"]:
+                if len(items) != 1 or items[0].get("id") != persisted_scores["opportunity_id"]:
                     report["restart_score_check"] = {
-                        "expected_opportunity_id": persisted_scores["same_opportunity_id"],
+                        "expected_opportunity_id": persisted_scores["opportunity_id"],
                         "observed": observed_scores,
                     }
                     persist_report(report)
