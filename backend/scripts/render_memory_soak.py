@@ -702,7 +702,7 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
                 description="Synthetic test only. Required skills: Python, robotics, embedded systems.",
                 location="Guadalajara, Jalisco, Mexico",
                 country="Mexico",
-                category="job",
+                category="research",
                 official_url=f"https://example.test/opportunities/{size}/incremental",
                 status="unknown",
                 evidence_source="",
@@ -714,7 +714,10 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
                 db.commit()
                 db.refresh(incremental)
                 incremental_id = incremental.id
-            incremental_query = "/api/opportunities/page?q=Synthetic%20Incremental%20Firmware%20Internship&page_size=1"
+            incremental_query = (
+                "/api/opportunities/page?q=Synthetic%20Incremental%20Firmware%20Internship"
+                "&program_type=Research%20Internship&page_size=1"
+            )
             for email, owner in ((EMAIL_A, OWNER_A), (EMAIL_B, OWNER_B)):
                 queued_response, _ = request(client, incremental_query, identity_headers(email, owner), report=report)
                 if queued_response.status_code != 200 or not queued_response.json().get("items"):
