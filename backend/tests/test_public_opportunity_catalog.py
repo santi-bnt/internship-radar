@@ -2,6 +2,7 @@ from datetime import date, datetime, timezone
 import importlib.util
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import create_engine, event, func, select
@@ -424,6 +425,93 @@ def test_unified_dashboard_summary_handles_full_catalog_without_n_plus_one(monke
     assert calls == 1412
     assert first_selects <= 8
     assert selects - first_selects <= 8
+
+
+@pytest.mark.parametrize("size", [1412, 5000, 10000])
+def test_large_catalog_projection_reuses_owner_score_cache(size, monkeypatch):
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    owner = f"cache-regression-{size}"
+    with Session(engine) as db:
+        db.add_all(PublicOpportunity(
+            source_key="Synthetic cache regression", external_key=f"{size}-{index}",
+            company=f"Company {index % 50}", title=f"Opportunity {index}",
+            description="Public opportunity", location="Mexico", country="Mexico", category="job",
+            official_url=f"https://example.org/cache-regression/{size}/{index}", status="unknown",
+            evidence_source="", evidence_url=f"https://example.org/cache-regression/{size}/{index}",
+            payload_hash=f"{index:064x}",
+        ) for index in range(size))
+        db.commit()
+
+    calls = 0
+    original = shared_opportunities._profile_evaluation
+
+    def counted(row, profile, resume):
+        nonlocal calls
+        calls += 1
+        return original(row, profile, resume)
+
+    monkeypatch.setattr(shared_opportunities, "_profile_evaluation", counted)
+    selects = 0
+
+    def count_selects(_connection, _cursor, statement, _parameters, _context, _executemany):
+        nonlocal selects
+        if statement.lstrip().upper().startswith("SELECT"):
+            selects += 1
+
+    event.listen(engine, "before_cursor_execute", count_selects)
+    try:
+        with Session(engine) as db:
+            summary = shared_opportunities.summary_for_owner(db, owner)
+            summary_selects = selects
+            assert summary["total_unique"] == size
+            assert calls == size
+            page = shared_opportunities.page_for_owner(db, owner, filters={"country": "Mexico"}, page_size=24)
+            page_selects = selects - summary_selects
+            assert page["total"] == size and len(page["items"]) == 24
+            assert calls == size
+            assert summary_selects <= 8 and page_selects <= 8
+    finally:
+        event.remove(engine, "before_cursor_execute", count_selects)
+        engine.dispose()
+        with shared_opportunities._EVALUATION_CACHE_LOCK:
+            for key in list(shared_opportunities._EVALUATION_CACHE):
+                if key[0] == owner:
+                    del shared_opportunities._EVALUATION_CACHE[key]
+
+
+def test_profile_evaluation_cache_evicts_old_entries_to_stay_bounded(monkeypatch):
+    calls = 0
+    original = shared_opportunities._profile_evaluation
+
+    def counted(row, profile, resume):
+        nonlocal calls
+        calls += 1
+        return original(row, profile, resume)
+
+    monkeypatch.setattr(shared_opportunities, "_profile_evaluation", counted)
+    owner = "bounded-cache-test"
+    first_row = None
+    for row_id in range(shared_opportunities._EVALUATION_CACHE_LIMIT + 1):
+        row = SimpleNamespace(id=row_id, payload_hash=str(row_id))
+        if first_row is None:
+            first_row = row
+        shared_opportunities._cached_profile_evaluation(owner, row, None, None)
+
+    try:
+        cache_entries = [
+            key for key in shared_opportunities._EVALUATION_CACHE
+            if key[0] == owner
+        ]
+        assert len(cache_entries) == shared_opportunities._EVALUATION_CACHE_LIMIT
+        assert calls == shared_opportunities._EVALUATION_CACHE_LIMIT + 1
+        shared_opportunities._cached_profile_evaluation(owner, first_row, None, None)
+        assert calls == shared_opportunities._EVALUATION_CACHE_LIMIT + 2
+    finally:
+        with shared_opportunities._EVALUATION_CACHE_LOCK:
+            for key in list(shared_opportunities._EVALUATION_CACHE):
+                if key[0] == owner:
+                    del shared_opportunities._EVALUATION_CACHE[key]
 
 
 def test_automation_identity_bootstrap_is_neutral_scoped_and_idempotent(engine, monkeypatch):
