@@ -512,7 +512,8 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
             raise RuntimeError("Profile-specific scoring request failed.")
         batch_limit = max(1, (2 * size + 99) // 100 + 1)
         worker_output = run([
-            "docker", "exec", BACKEND_NAME, "python", "/app/scripts/process_public_opportunity_evaluations.py",
+            "docker", "exec", "--workdir", "/app", BACKEND_NAME,
+            "python", "-m", "scripts.process_public_opportunity_evaluations",
             "--batch-size", "100", "--max-batches", str(batch_limit), "--no-enqueue",
         ])
         worker_result = json.loads(worker_output)

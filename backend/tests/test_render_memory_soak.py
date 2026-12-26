@@ -427,13 +427,16 @@ def test_full_benchmark_flow_handles_all_simulated_http_responses(monkeypatch, c
     monkeypatch.setattr(soak, "record_last_measurement", lambda *_args: None)
     monkeypatch.setattr(soak, "memory_mib", lambda: 120.0)
     monkeypatch.setattr(soak, "container_peak_mib", lambda: 130.0)
+    worker_commands = []
+
     def fake_run(command, **_kwargs):
         if command[:2] == ["docker", "inspect"]:
             return json.dumps([{
                 "State": {"Status": "running", "ExitCode": 0, "OOMKilled": False},
                 "RestartCount": 0,
             }])
-        if command[:4] == ["docker", "exec", soak.BACKEND_NAME, "python"]:
+        if command[:4] == ["docker", "exec", "--workdir", "/app"]:
+            worker_commands.append(command)
             return json.dumps({"claimed": 2824, "completed": 2824, "retried": 0, "failed": 0})
         return ""
     monkeypatch.setattr(soak, "run", fake_run)
@@ -449,6 +452,8 @@ def test_full_benchmark_flow_handles_all_simulated_http_responses(monkeypatch, c
         report = json.loads(report_path.read_text(encoding="utf-8"))
 
     assert report["status"] == "passed"
+    assert len(worker_commands) == 1
+    assert worker_commands[0][5:8] == ["python", "-m", "scripts.process_public_opportunity_evaluations"]
     assert report["scale"][0]["persistent_evaluation_batch"]["completed"] == 2824
     profile_scores = report["scale"][0]["profile_scores"]
     assert profile_scores["same_opportunity_id"] == -1
