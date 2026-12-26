@@ -11,7 +11,6 @@ from bs4 import BeautifulSoup
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.jobs.refresh import _merge_duplicate, persist_analysis
 from app.models import CandidateJobOverride, Job, UserProfile
 from app.services.dedupe import same_job
 from app.services.force_apply import can_force_apply_now, is_application_confirmed_unavailable, set_force_apply_now
@@ -587,6 +586,8 @@ def persist_imported_job(
             or not job.official_apply_url
             or normalized.verification_status == "verified"
         ):
+            from app.jobs.refresh import _merge_duplicate
+
             _merge_duplicate(job, data)
             for field, previous in existing_content.items():
                 if len(previous or "") > len(getattr(job, field) or ""):
@@ -610,6 +611,8 @@ def persist_imported_job(
     raw["import_method"] = "manual_url"
     raw["last_submitted_url"] = submitted_url
     job.raw_data = raw
+    from app.jobs.refresh import persist_analysis
+
     persist_analysis(db, job, profile)
     from app.services.discovery_records import record_discovery
     record_discovery(db, job, data | {"discovered_from_source": "manual_url", "original_source_url": submitted_url})

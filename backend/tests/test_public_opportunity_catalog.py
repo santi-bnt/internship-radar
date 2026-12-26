@@ -514,6 +514,86 @@ def test_profile_evaluation_cache_evicts_old_entries_to_stay_bounded(monkeypatch
                     del shared_opportunities._EVALUATION_CACHE[key]
 
 
+def test_profile_evaluation_cache_invalidates_owner_on_profile_version_change(monkeypatch):
+    calls = 0
+
+    def counted(_row, _profile, _resume):
+        nonlocal calls
+        calls += 1
+        return {"score": calls}
+
+    monkeypatch.setattr(shared_opportunities, "_profile_evaluation", counted)
+    owner = "profile-version-cache-test"
+    row = SimpleNamespace(id=1, payload_hash="versioned")
+    profile = SimpleNamespace(updated_at=datetime(2026, 12, 1, tzinfo=timezone.utc))
+    try:
+        assert shared_opportunities._cached_profile_evaluation(owner, row, profile, None)["score"] == 1
+        assert shared_opportunities._cached_profile_evaluation(owner, row, profile, None)["score"] == 1
+        profile.updated_at = datetime(2026, 12, 2, tzinfo=timezone.utc)
+        assert shared_opportunities._cached_profile_evaluation(owner, row, profile, None)["score"] == 2
+        assert calls == 2
+        assert len([key for key in shared_opportunities._EVALUATION_CACHE if key[0] == owner]) == 1
+    finally:
+        with shared_opportunities._EVALUATION_CACHE_LOCK:
+            for key in list(shared_opportunities._EVALUATION_CACHE):
+                if key[0] == owner:
+                    del shared_opportunities._EVALUATION_CACHE[key]
+            shared_opportunities._OWNER_EVALUATION_VERSION.pop(owner, None)
+
+
+def test_profile_evaluation_cache_coalesces_same_key_concurrently(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Lock
+    import time
+
+    calls = 0
+    calls_lock = Lock()
+    barrier = Barrier(6)
+
+    def counted(_row, _profile, _resume):
+        nonlocal calls
+        with calls_lock:
+            calls += 1
+        time.sleep(0.03)
+        return {"score": 77}
+
+    monkeypatch.setattr(shared_opportunities, "_profile_evaluation", counted)
+    owner = "singleflight-cache-test"
+    row = SimpleNamespace(id=1, payload_hash="same-key")
+
+    def evaluate():
+        barrier.wait(timeout=2)
+        return shared_opportunities._cached_profile_evaluation(owner, row, None, None)
+
+    try:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(lambda _: evaluate(), range(6)))
+        assert results == [{"score": 77}] * 6
+        assert calls == 1
+    finally:
+        with shared_opportunities._EVALUATION_CACHE_LOCK:
+            shared_opportunities._EVALUATION_CACHE.pop((owner, row.id, row.payload_hash, "", ""), None)
+            shared_opportunities._OWNER_EVALUATION_VERSION.pop(owner, None)
+
+
+def test_profile_version_index_is_bounded(monkeypatch):
+    monkeypatch.setattr(shared_opportunities, "_OWNER_EVALUATION_VERSION_LIMIT", 2)
+    monkeypatch.setattr(shared_opportunities, "_profile_evaluation", lambda *_: {"score": 50})
+    owners = ["version-index-a", "version-index-b", "version-index-c"]
+    try:
+        for index, owner in enumerate(owners):
+            row = SimpleNamespace(id=index + 1, payload_hash="bounded")
+            shared_opportunities._cached_profile_evaluation(owner, row, None, None)
+        assert len(shared_opportunities._OWNER_EVALUATION_VERSION) <= 2
+    finally:
+        with shared_opportunities._EVALUATION_CACHE_LOCK:
+            for owner in owners:
+                shared_opportunities._OWNER_EVALUATION_VERSION.pop(owner, None)
+                for key in list(shared_opportunities._EVALUATION_CACHE):
+                    if key[0] == owner:
+                        shared_opportunities._EVALUATION_CACHE.pop(key, None)
+
+
 def test_automation_identity_bootstrap_is_neutral_scoped_and_idempotent(engine, monkeypatch):
     monkeypatch.setattr(settings, "automation_user_id", "automation-service")
     monkeypatch.setattr(settings, "primary_user_id", "personal-owner")
