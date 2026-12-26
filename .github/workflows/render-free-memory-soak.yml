@@ -9,6 +9,12 @@ on:
         type: choice
         options: ["no", "yes"]
         default: "no"
+      test_mode:
+        description: Run the 1,412-row endpoint smoke test or the full scale and sustained soak
+        required: true
+        type: choice
+        options: ["smoke", "full"]
+        default: "smoke"
       soak_minutes:
         description: Sustained synthetic API run duration (30 minutes minimum)
         required: true
@@ -53,13 +59,14 @@ jobs:
         run: python -m pip install -r backend/requirements.txt
       - name: Build the backend image
         run: docker build -t internship-radar-memory-soak -f backend/Dockerfile backend
-      - name: Run isolated 512 MiB scale and 30 minute soak
+      - name: Run isolated 512 MiB ${{ inputs.test_mode }} benchmark
         env:
           DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/postgres
           PYTHONPATH: backend
         run: >-
           python backend/scripts/render_memory_soak.py
           --image internship-radar-memory-soak
+          --mode "${{ inputs.test_mode }}"
           --sizes 1412,5000,10000
           --soak-minutes "${{ inputs.soak_minutes }}"
           --report memory-soak-results.json

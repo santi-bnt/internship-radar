@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -30,6 +31,9 @@ EMAIL_B = "memory-b@example.test"
 TEST_SECRET = "isolated-memory-soak-signing-secret"
 TEST_INTERNAL_SECRET = "isolated-memory-soak-internal-secret"
 TEST_TOKEN_TTL_SECONDS = 90
+NORMAL_TIMEOUT = httpx.Timeout(connect=3.0, read=15.0, write=15.0, pool=3.0)
+SCORING_TIMEOUT = httpx.Timeout(connect=3.0, read=45.0, write=15.0, pool=3.0)
+DOCUMENT_TIMEOUT = httpx.Timeout(connect=3.0, read=90.0, write=30.0, pool=3.0)
 
 
 def run(command: list[str], *, check: bool = True, capture: bool = True) -> str:
@@ -154,7 +158,7 @@ def identity_headers(email: str, owner: str) -> dict[str, str]:
     return {"x-internal-api-secret": TEST_INTERNAL_SECRET, "x-user-identity": f"{encoded}.{signature}"}
 
 
-def start_backend(image: str) -> None:
+def start_backend(image: str, report: dict | None = None) -> None:
     run(["docker", "rm", "-f", BACKEND_NAME], check=False)
     run([
         "docker", "run", "-d", "--name", BACKEND_NAME,
@@ -175,13 +179,15 @@ def start_backend(image: str) -> None:
         "--lifespan", "off", "--limit-concurrency", "4", "--timeout-keep-alive", "5",
     ])
     deadline = time.monotonic() + 120
-    while time.monotonic() < deadline:
-        try:
-            response = httpx.get(f"{BASE_URL}/health", timeout=2)
-            if response.status_code == 200:
-                return
-        except httpx.HTTPError:
-            time.sleep(1)
+    health_timeout = httpx.Timeout(connect=1.0, read=2.0, write=2.0, pool=1.0)
+    with httpx.Client() as client:
+        while time.monotonic() < deadline:
+            try:
+                response, _ = request(client, "/health", {}, report=report, timeout_override=health_timeout)
+                if response.status_code == 200:
+                    return
+            except httpx.HTTPError:
+                time.sleep(1)
     logs = run(["docker", "logs", BACKEND_NAME], check=False)
     raise RuntimeError(f"Isolated backend did not become ready. Last container logs:\n{logs[-5000:]}")
 
@@ -218,12 +224,95 @@ def record_last_measurement(report: dict) -> None:
         peak = round(value, 1) if value is not None else None
     except (OSError, RuntimeError, subprocess.SubprocessError):
         pass
+    rss = hwm = None
+    try:
+        status = run(["docker", "exec", BACKEND_NAME, "cat", "/proc/1/status"], check=False)
+        rss_match = re.search(r"(?m)^VmRSS:\s+(\d+)\s+kB", status)
+        hwm_match = re.search(r"(?m)^VmHWM:\s+(\d+)\s+kB", status)
+        rss = round(int(rss_match.group(1)) / 1024, 1) if rss_match else None
+        hwm = round(int(hwm_match.group(1)) / 1024, 1) if hwm_match else None
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        pass
+    state = None
+    try:
+        inspection = json.loads(run(["docker", "inspect", BACKEND_NAME], check=False) or "[]")
+        if inspection:
+            state = inspection[0].get("State", {})
+            restart_count = inspection[0].get("RestartCount", 0)
+        else:
+            restart_count = None
+    except (TypeError, ValueError, json.JSONDecodeError):
+        restart_count = None
     report["last_measurement"] = {
         "phase": report.get("phase", "unknown"),
         "captured_at": datetime.now(timezone.utc).isoformat(),
         "container_current_mib": current,
         "container_peak_mib": peak,
+        "process_rss_mib": rss,
+        "process_hwm_mib": hwm,
+        "oom_killed": state.get("OOMKilled") if state else None,
+        "restart_count": restart_count,
     }
+
+
+def capture_container_diagnostics(report: dict, phase: str) -> None:
+    inspection_text = run(["docker", "inspect", BACKEND_NAME], check=False)
+    state_summary = None
+    if inspection_text:
+        try:
+            inspection = json.loads(inspection_text)[0]
+            state = inspection.get("State", {})
+            state_summary = {
+                "status": state.get("Status"),
+                "exit_code": state.get("ExitCode"),
+                "oom_killed": state.get("OOMKilled", False),
+                "restart_count": inspection.get("RestartCount", 0),
+                "memory_limit_bytes": inspection.get("HostConfig", {}).get("Memory"),
+            }
+        except (IndexError, TypeError, ValueError, json.JSONDecodeError):
+            state_summary = {"inspect_available": False}
+    logs = run(["docker", "logs", BACKEND_NAME], check=False)
+    allowed = {"request_id", "code_version", "method", "route", "status", "duration_ms",
+               "active_at_start", "active_after", "sql_queries", "memory_before", "memory_after"}
+    telemetry: list[dict[str, str]] = []
+    for line in logs.splitlines():
+        if "http_request " not in line:
+            continue
+        fields = dict(re.findall(r"([a-z_]+)=([^\s]+)", line))
+        for label in ("memory_before", "memory_after"):
+            snapshot = re.search(rf"{label}=(\{{.*?\}})(?=\s+[a-z_]+=|$)", line)
+            if snapshot:
+                fields[label] = snapshot.group(1)
+        clean = {key: value for key, value in fields.items() if key in allowed}
+        if "route" in clean:
+            clean["route"] = route_name(clean["route"])
+        if clean:
+            telemetry.append(clean)
+    by_id = {item.get("request_id"): item for item in telemetry if item.get("request_id")}
+    for attempt in report.get("requests", []):
+        match = by_id.get(attempt.get("request_id"))
+        if match and match.get("sql_queries", "").isdigit():
+            attempt["sql_queries"] = int(match["sql_queries"])
+            attempt["backend_duration_ms"] = float(match["duration_ms"])
+            for label in ("memory_before", "memory_after"):
+                snapshot = match.get(label, "")
+                metrics = {}
+                for key, output_key in (("rss_bytes", "rss_mib"), ("peak_rss_bytes", "peak_rss_mib"),
+                                        ("container_memory_bytes", "cgroup_current_mib"),
+                                        ("container_memory_limit_bytes", "cgroup_limit_mib"),
+                                        ("container_memory_peak_bytes", "cgroup_peak_mib")):
+                    found = re.search(rf"['\"]{key}['\"]:\s*(\d+)", snapshot)
+                    metrics[output_key] = round(int(found.group(1)) / 1048576, 1) if found else None
+                attempt[label] = metrics
+    report.setdefault("container_diagnostics", []).append({
+        "phase": phase,
+        "captured_at": datetime.now(timezone.utc).isoformat(),
+        "state": state_summary,
+        "http_telemetry": telemetry[-200:],
+        "sanitized_container_logs": telemetry[-200:],
+    })
+    record_last_measurement(report)
+    persist_report(report)
 
 
 def safe_error(exc: Exception) -> dict[str, str]:
@@ -239,28 +328,108 @@ def safe_error(exc: Exception) -> dict[str, str]:
     return {"type": type(exc).__name__, "message": message}
 
 
-def request(client: httpx.Client, path: str, headers: dict[str, str]) -> tuple[httpx.Response, float]:
+def route_name(path: str) -> str:
+    route = path.split("?", 1)[0]
+    return re.sub(r"/-?\d+(?=/|$)", "/{id}", route)
+
+
+def timeout_for(method: str, path: str) -> httpx.Timeout:
+    route = route_name(path)
+    method = method.upper()
+    if route in {"/api/stats", "/api/opportunities/page", "/api/resume-studio/analysis",
+                 "/api/best-resume/analysis", "/api/kospie/analyze"}:
+        return SCORING_TIMEOUT
+    if method == "POST" and route in {"/api/resume-studio/resumes", "/api/best-resume/versions"}:
+        return DOCUMENT_TIMEOUT
+    return NORMAL_TIMEOUT
+
+
+def timeout_payload(timeout: httpx.Timeout) -> dict[str, float | None]:
+    return {name: getattr(timeout, name) for name in ("connect", "read", "write", "pool")}
+
+
+def selected_sizes(mode: str, configured: str) -> list[int]:
+    if mode == "smoke":
+        return [1412]
+    return [int(item) for item in configured.split(",")]
+
+
+def persist_report(report: dict) -> None:
+    destination_value = report.get("report_path")
+    if not destination_value:
+        return
+    destination = Path(destination_value)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    payload = {key: value for key, value in report.items() if key != "report_path"}
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=destination.parent,
+                                     prefix=f".{destination.name}.", suffix=".tmp", delete=False) as handle:
+        temporary = Path(handle.name)
+        handle.write(json.dumps(payload, indent=2))
+    temporary.replace(destination)
+
+
+def request(
+    client: httpx.Client,
+    path: str,
+    headers: dict[str, str] | None,
+    *,
+    method: str = "GET",
+    report: dict | None = None,
+    json_body: dict | None = None,
+    timeout_override: httpx.Timeout | None = None,
+) -> tuple[httpx.Response, float]:
+    timeout = timeout_override or timeout_for(method, path)
     started = time.perf_counter()
-    response = client.get(f"{BASE_URL}{path}", headers=headers, timeout=90)
-    return response, time.perf_counter() - started
+    attempt = {
+        "method": method.upper(), "route": route_name(path), "started_at": datetime.now(timezone.utc).isoformat(),
+        "timeout_seconds": timeout_payload(timeout), "status": "in_flight",
+    }
+    if report is not None:
+        report.setdefault("requests", []).append(attempt)
+        report["active_request"] = attempt
+        persist_report(report)
+    try:
+        response = client.request(method, f"{BASE_URL}{path}", headers=headers, timeout=timeout, json=json_body)
+    except httpx.RequestError as exc:
+        attempt.update({"status": "timeout" if isinstance(exc, httpx.TimeoutException) else "request_error",
+                        "duration_ms": round((time.perf_counter() - started) * 1000, 1),
+                        "error_type": type(exc).__name__})
+        if report is not None:
+            report["failed_request"] = {"method": attempt["method"], "route": attempt["route"],
+                                        "timeout_seconds": attempt["timeout_seconds"], "error_type": attempt["error_type"]}
+            report.pop("active_request", None)
+            record_last_measurement(report)
+            persist_report(report)
+        raise
+    elapsed = time.perf_counter() - started
+    attempt.update({"status": response.status_code, "duration_ms": round(elapsed * 1000, 1),
+                    "request_id": response.headers.get("x-request-id")})
+    if report is not None:
+        report.pop("active_request", None)
+        persist_report(report)
+    return response, elapsed
 
 
 def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
     results = {"size": size, "endpoints": {}, "max_memory_mib": memory_mib()}
+    report["scale"].append(results)
     with httpx.Client() as client:
         for path, key in (("/api/stats", "stats"), ("/api/opportunities/page?country=Mexico&page_size=24", "mexico"),
                           ("/api/opportunities/page?q=Guadalajara&country=Mexico&page_size=24", "guadalajara"),
                           ("/api/opportunities/page?country=United%20States&page_size=24", "united_states"),
                           ("/api/opportunities/page?country=Canada&page_size=24", "canada"),
                           ("/api/opportunities/page?program_type=Research%20Internship&page_size=24", "research")):
-            response, elapsed = request(client, path, identity_headers(EMAIL_A, OWNER_A))
+            response, elapsed = request(client, path, identity_headers(EMAIL_A, OWNER_A), report=report)
             if response.status_code != 200:
                 report["failed_request"] = {
+                    "method": "GET",
                     "route": path.split("?", 1)[0],
                     "status": response.status_code,
+                    "timeout_seconds": timeout_payload(timeout_for("GET", path)),
                     "request_id": response.headers.get("x-request-id"),
                 }
                 record_last_measurement(report)
+                persist_report(report)
                 raise RuntimeError(f"Isolated {key} request failed with {response.status_code}.")
             data = response.json()
             results["endpoints"][key] = {"latency_ms": round(elapsed * 1000, 1), "request_id": response.headers.get("x-request-id")}
@@ -280,8 +449,8 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
                     raise RuntimeError(f"{key} total {data['total']} != expected {expected_count} at size {size}.")
             elif key == "research" and data["total"] != expected["research"]:
                 raise RuntimeError(f"Research total {data['total']} != expected {expected['research']} at size {size}.")
-        first = client.get(f"{BASE_URL}/api/opportunities/page?q=Robotics%20Embedded%20Internship&page_size=1", headers=identity_headers(EMAIL_A, OWNER_A))
-        second = client.get(f"{BASE_URL}/api/opportunities/page?q=Robotics%20Embedded%20Internship&page_size=1", headers=identity_headers(EMAIL_B, OWNER_B))
+        first, _ = request(client, "/api/opportunities/page?q=Robotics%20Embedded%20Internship&page_size=1", identity_headers(EMAIL_A, OWNER_A), report=report)
+        second, _ = request(client, "/api/opportunities/page?q=Robotics%20Embedded%20Internship&page_size=1", identity_headers(EMAIL_B, OWNER_B), report=report)
         if first.status_code != 200 or second.status_code != 200:
             raise RuntimeError("Profile-specific scoring request failed.")
         first_score = first.json()["items"][0]["fit_score"]
@@ -289,39 +458,37 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
         if first_score == second_score:
             raise RuntimeError("Different synthetic profiles unexpectedly received identical scores.")
         results["profile_scores"] = {"owner_a": first_score, "owner_b": second_score}
-        favorite_a = client.get(f"{BASE_URL}/api/opportunities/page?favorite=true&page_size=5", headers=identity_headers(EMAIL_A, OWNER_A))
-        favorite_b = client.get(f"{BASE_URL}/api/opportunities/page?favorite=true&page_size=5", headers=identity_headers(EMAIL_B, OWNER_B))
+        favorite_a, _ = request(client, "/api/opportunities/page?favorite=true&page_size=5", identity_headers(EMAIL_A, OWNER_A), report=report)
+        favorite_b, _ = request(client, "/api/opportunities/page?favorite=true&page_size=5", identity_headers(EMAIL_B, OWNER_B), report=report)
         if favorite_a.status_code != 200 or favorite_b.status_code != 200 or favorite_a.json()["total"] != 1 or favorite_b.json()["total"] != 0:
             raise RuntimeError("Shared catalog favorite isolation failed.")
         results["favorite_isolation"] = "passed"
-        note_update = client.put(
-            f"{BASE_URL}/api/opportunities/-1",
-            headers=identity_headers(EMAIL_A, OWNER_A),
-            json={
+        note_update, _ = request(
+            client, "/api/opportunities/-1", identity_headers(EMAIL_A, OWNER_A), method="PUT", report=report,
+            json_body={
                 "program": "Robotics Embedded Internship",
                 "organization": "Synthetic Company 0",
                 "official_url": f"https://example.test/opportunities/{size}/0",
                 "notes": "synthetic owner A note",
             },
         )
-        owner_b_view = client.get(
-            f"{BASE_URL}/api/opportunities/page?q=Robotics%20Embedded%20Internship&page_size=1",
-            headers=identity_headers(EMAIL_B, OWNER_B),
-        )
+        owner_b_view, _ = request(client, "/api/opportunities/page?q=Robotics%20Embedded%20Internship&page_size=1", identity_headers(EMAIL_B, OWNER_B), report=report)
         if note_update.status_code != 200 or owner_b_view.status_code != 200 or owner_b_view.json()["items"][0].get("notes"):
             raise RuntimeError("Shared catalog notes were not isolated by user.")
-        applied = client.post(f"{BASE_URL}/api/opportunities/-1/applied", headers=identity_headers(EMAIL_A, OWNER_A))
-        apps_a = client.get(f"{BASE_URL}/api/applications", headers=identity_headers(EMAIL_A, OWNER_A))
-        apps_b = client.get(f"{BASE_URL}/api/applications", headers=identity_headers(EMAIL_B, OWNER_B))
+        applied, _ = request(client, "/api/opportunities/-1/applied", identity_headers(EMAIL_A, OWNER_A), method="POST", report=report)
+        apps_a, _ = request(client, "/api/applications", identity_headers(EMAIL_A, OWNER_A), report=report)
+        apps_b, _ = request(client, "/api/applications", identity_headers(EMAIL_B, OWNER_B), report=report)
         if applied.status_code != 200 or apps_a.status_code != 200 or apps_b.status_code != 200 or len(apps_a.json()) != 1 or apps_b.json():
             raise RuntimeError("Shared opportunity application isolation failed.")
         results["notes_and_applications_isolation"] = "passed"
         with ThreadPoolExecutor(max_workers=2) as pool:
             futures = [
                 pool.submit(
-                    client.get,
-                    f"{BASE_URL}/api/opportunities/page?country=Mexico&page_size=12",
-                    headers=identity_headers(email, owner),
+                    request,
+                    client,
+                    "/api/opportunities/page?country=Mexico&page_size=12",
+                    identity_headers(email, owner),
+                    report=report,
                 )
                 for email, owner in ((EMAIL_A, OWNER_A), (EMAIL_B, OWNER_B))
             ]
@@ -330,34 +497,34 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
             raise RuntimeError("Concurrent requests for different users failed.")
         results["concurrent_users"] = "passed"
         for path in ("/api/resume-studio/analysis?profile_id=general", "/api/best-resume/analysis"):
-            response = client.get(f"{BASE_URL}{path}", headers=identity_headers(EMAIL_A, OWNER_A))
+            response, _ = request(client, path, identity_headers(EMAIL_A, OWNER_A), report=report)
             if response.status_code != 200:
                 raise RuntimeError(f"Synthetic user feature probe failed for {path.split('?')[0]} with {response.status_code}.")
-        kospie = client.post(f"{BASE_URL}/api/kospie/analyze", headers=identity_headers(EMAIL_A, OWNER_A))
+        kospie, _ = request(client, "/api/kospie/analyze", identity_headers(EMAIL_A, OWNER_A), method="POST", report=report)
         if kospie.status_code != 200:
             raise RuntimeError(f"Synthetic KOSPIE analysis failed with {kospie.status_code}.")
         results["resume_studio_best_resume_kospie_applications"] = "passed"
         if size == 1412:
-            studio = client.post(f"{BASE_URL}/api/resume-studio/resumes", headers=identity_headers(EMAIL_A, OWNER_A))
+            studio, _ = request(client, "/api/resume-studio/resumes", identity_headers(EMAIL_A, OWNER_A), method="POST", report=report)
             studio_pdf_url = studio.json().get("pdf_url") if studio.status_code == 200 else None
-            studio_pdf = client.get(f"{BASE_URL}{studio_pdf_url}", headers=identity_headers(EMAIL_A, OWNER_A)) if studio_pdf_url else None
+            studio_pdf = request(client, studio_pdf_url, identity_headers(EMAIL_A, OWNER_A), report=report)[0] if studio_pdf_url else None
             if not studio_pdf or studio_pdf.status_code != 200 or not studio_pdf.content.startswith(b"%PDF"):
                 raise RuntimeError("Synthetic Resume Studio PDF generation/download failed.")
 
-            best = client.post(f"{BASE_URL}/api/best-resume/versions", headers=identity_headers(EMAIL_A, OWNER_A))
+            best, _ = request(client, "/api/best-resume/versions", identity_headers(EMAIL_A, OWNER_A), method="POST", report=report)
             if best.status_code != 200:
                 raise RuntimeError(f"Synthetic Best Resume generation failed with {best.status_code}.")
             deadline = time.monotonic() + 120
             best_version = best.json()
             while best_version.get("status") in {"queued", "generating"} and time.monotonic() < deadline:
                 time.sleep(1)
-                history = client.get(f"{BASE_URL}/api/best-resume/versions", headers=identity_headers(EMAIL_A, OWNER_A))
+                history, _ = request(client, "/api/best-resume/versions", identity_headers(EMAIL_A, OWNER_A), report=report)
                 if history.status_code != 200 or not history.json():
                     raise RuntimeError("Synthetic Best Resume generation history is unavailable.")
                 best_version = history.json()[0]
             if best_version.get("status") != "compiled" or not best_version.get("pdf_url"):
                 raise RuntimeError("Synthetic Best Resume did not finish PDF generation.")
-            best_pdf = client.get(f"{BASE_URL}{best_version['pdf_url']}", headers=identity_headers(EMAIL_A, OWNER_A))
+            best_pdf, _ = request(client, best_version["pdf_url"], identity_headers(EMAIL_A, OWNER_A), report=report)
             if best_pdf.status_code != 200 or not best_pdf.content.startswith(b"%PDF"):
                 raise RuntimeError("Synthetic Best Resume PDF download failed.")
             results["resume_studio_and_best_resume_pdf"] = "passed"
@@ -379,7 +546,7 @@ def run_soak(minutes: int, report: dict) -> None:
         owner, email = (OWNER_A, EMAIL_A) if cycle % 2 == 0 else (OWNER_B, EMAIL_B)
         with httpx.Client() as client:
             for path in ("/api/stats", f"/api/opportunities/page?country={country_paths[cycle % 3]}&page_size=24", "/api/jobs?page_size=10"):
-                response, _ = request(client, path, identity_headers(email, owner))
+                response, _ = request(client, path, identity_headers(email, owner), report=report)
                 if response.status_code != 200:
                     raise RuntimeError(f"Soak request failed: status={response.status_code}, route={path.split('?')[0]}.")
                 samples.append(memory_mib())
@@ -411,6 +578,7 @@ def main() -> int:
     parser.add_argument("--image", required=True)
     parser.add_argument("--sizes", default="1412,5000,10000")
     parser.add_argument("--soak-minutes", type=int, default=30)
+    parser.add_argument("--mode", choices=("smoke", "full"), default="full")
     parser.add_argument("--report", default="memory-soak-results.json")
     args = parser.parse_args()
     report: dict = {
@@ -420,53 +588,58 @@ def main() -> int:
         "status": "running",
         "phase": "initialize",
         "scale": [],
+        "requests": [],
+        "report_path": args.report,
+        "mode": args.mode,
     }
     exit_code = 0
     try:
-        for size in (int(item) for item in args.sizes.split(",")):
+        sizes = selected_sizes(args.mode, args.sizes)
+        for size in sizes:
             report["phase"] = f"seed:{size}"
             report["active_size"] = size
             expected = seed_database(size)
             report["phase"] = f"start_backend:{size}"
-            start_backend(args.image)
+            if report.get("container_diagnostics"):
+                capture_container_diagnostics(report, f"before_start:{size}")
+            start_backend(args.image, report=report)
             report["phase"] = f"scale:{size}"
-            report["scale"].append(check_scale(size, expected, report))
+            check_scale(size, expected, report)
+            capture_container_diagnostics(report, f"after_scale:{size}")
             report.pop("active_size", None)
-        report["phase"] = "soak"
-        run_soak(args.soak_minutes, report)
+        if args.mode == "full":
+            report["phase"] = "soak"
+            run_soak(args.soak_minutes, report)
+        else:
+            report["smoke"] = {"status": "passed", "size": sizes[0]}
         report["phase"] = "restart"
         run(["docker", "restart", BACKEND_NAME])
         deadline = time.monotonic() + 120
-        while time.monotonic() < deadline:
-            try:
-                if httpx.get(f"{BASE_URL}/health", timeout=2).status_code == 200:
-                    break
-            except httpx.HTTPError:
-                time.sleep(1)
         with httpx.Client() as client:
-            restarted, elapsed = request(client, "/api/stats", identity_headers(EMAIL_A, OWNER_A))
-        if restarted.status_code != 200 or restarted.json()["opportunity_catalog"]["total_unique"] != 10000:
+            health_timeout = httpx.Timeout(connect=1.0, read=2.0, write=2.0, pool=1.0)
+            while time.monotonic() < deadline:
+                try:
+                    if request(client, "/health", {}, report=report, timeout_override=health_timeout)[0].status_code == 200:
+                        break
+                except httpx.HTTPError:
+                    time.sleep(1)
+            restarted, elapsed = request(client, "/api/stats", identity_headers(EMAIL_A, OWNER_A), report=report)
+        expected_final_size = sizes[-1]
+        if restarted.status_code != 200 or restarted.json()["opportunity_catalog"]["total_unique"] != expected_final_size:
             raise RuntimeError("Persistent PostgreSQL catalog did not survive full backend restart.")
         report["restart"] = {"status": "passed", "cold_summary_ms": round(elapsed * 1000, 1), "memory_mib": round(memory_mib(), 1)}
-        logs = run(["docker", "logs", BACKEND_NAME], check=False)
-        for scale in report["scale"]:
-            for endpoint in scale["endpoints"].values():
-                request_id = endpoint.get("request_id")
-                if not request_id:
-                    endpoint["sql_queries"] = None
-                    continue
-                matching = next((line for line in logs.splitlines() if f"request_id={request_id}" in line and "http_request" in line), "")
-                match = re.search(r"sql_queries=(\d+)", matching)
-                endpoint["sql_queries"] = int(match.group(1)) if match else None
+        capture_container_diagnostics(report, "before_cleanup")
         report["status"] = "passed"
         report["phase"] = "complete"
     except Exception as exc:
         report["status"] = "failed"
         report["error"] = safe_error(exc)
+        capture_container_diagnostics(report, report.get("phase", "unknown"))
         exit_code = 1
     finally:
         record_last_measurement(report)
         try:
+            capture_container_diagnostics(report, "before_container_removal")
             run(["docker", "rm", "-f", BACKEND_NAME], check=False)
             report["cleanup"] = {"container_removed": True}
         except Exception as exc:
@@ -474,6 +647,7 @@ def main() -> int:
             exit_code = 1
         report["completed_at"] = datetime.now(timezone.utc).isoformat()
         try:
+            report.pop("report_path", None)
             output = json.dumps(report, indent=2)
             destination = Path(args.report)
             destination.parent.mkdir(parents=True, exist_ok=True)

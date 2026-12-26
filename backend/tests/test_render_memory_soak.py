@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 
 from fastapi.testclient import TestClient
 import pytest
+import yaml
 from sqlalchemy import delete, select
 
 from app.core.config import settings
@@ -100,7 +101,7 @@ def test_soak_writes_partial_json_report_and_cleans_container_on_failure(monkeyp
 
     commands = []
     monkeypatch.setattr(soak, "seed_database", lambda _size: {"total": 1412})
-    monkeypatch.setattr(soak, "start_backend", lambda _image: None)
+    monkeypatch.setattr(soak, "start_backend", lambda _image, report=None: None)
     monkeypatch.setattr(soak, "request", lambda *_args, **_kwargs: (UnauthorizedResponse(), 0.01))
     monkeypatch.setattr(soak, "memory_mib", lambda: 123.4)
     monkeypatch.setattr(soak, "container_peak_mib", lambda: 150.0)
@@ -120,8 +121,10 @@ def test_soak_writes_partial_json_report_and_cleans_container_on_failure(monkeyp
         assert report["status"] == "failed"
         assert report["phase"] == "scale:1412"
         assert report["failed_request"] == {
+            "method": "GET",
             "route": "/api/stats",
             "status": 401,
+            "timeout_seconds": {"connect": 3.0, "read": 45.0, "write": 15.0, "pool": 3.0},
             "request_id": "synthetic-request-id",
         }
         assert report["error"]["type"] == "RuntimeError"
@@ -141,3 +144,172 @@ def test_soak_failure_messages_redact_secrets_and_email_addresses():
     assert soak.TEST_INTERNAL_SECRET not in message
     assert soak.EMAIL_A not in message
     assert "password" not in message
+
+
+def test_soak_timeout_budgets_distinguish_normal_scoring_and_document_requests():
+    assert soak.timeout_for("GET", "/api/applications").read == 15
+    assert soak.timeout_for("GET", "/api/stats").read == 45
+    assert soak.timeout_for("GET", "/api/opportunities/page?country=Mexico").read == 45
+    assert soak.timeout_for("POST", "/api/resume-studio/resumes").read == 90
+    assert soak.timeout_for("GET", "/api/generated-resumes/42/pdf").read == 15
+    assert soak.selected_sizes("smoke", "1412,5000,10000") == [1412]
+    assert soak.selected_sizes("full", "1412,5000,10000") == [1412, 5000, 10000]
+
+
+def test_tracked_request_records_method_route_timeout_and_completion():
+    class Response:
+        status_code = 200
+        headers = {"x-request-id": "synthetic-request"}
+
+    class Client:
+        def request(self, method, url, *, headers, timeout, json):
+            assert method == "GET"
+            assert url == f"{soak.BASE_URL}/api/stats?ignored=private"
+            assert timeout.read == 45
+            return Response()
+
+    with TemporaryDirectory(prefix="ir-memory-request-") as directory:
+        report_path = Path(directory) / "report.json"
+        report = {"report_path": str(report_path), "phase": "scale:1412", "requests": []}
+        response, elapsed = soak.request(
+            Client(), "/api/stats?ignored=private", {}, report=report
+        )
+
+        assert response.status_code == 200
+        assert elapsed >= 0
+        saved = json.loads(report_path.read_text(encoding="utf-8"))
+        assert saved["requests"][0]["route"] == "/api/stats"
+        assert saved["requests"][0]["method"] == "GET"
+        assert saved["requests"][0]["timeout_seconds"] == {
+            "connect": 3.0, "read": 45.0, "write": 15.0, "pool": 3.0
+        }
+        assert saved["requests"][0]["request_id"] == "synthetic-request"
+        assert saved["requests"][0]["status"] == 200
+        assert "ignored=private" not in report_path.read_text(encoding="utf-8")
+
+
+def test_tracked_timeout_persists_failed_endpoint_and_memory(monkeypatch):
+    class Client:
+        def request(self, *_args, **_kwargs):
+            raise soak.httpx.ReadTimeout("sensitive detail omitted")
+
+    monkeypatch.setattr(soak, "memory_mib", lambda: 115.9)
+    monkeypatch.setattr(soak, "container_peak_mib", lambda: 129.2)
+    with TemporaryDirectory(prefix="ir-memory-timeout-") as directory:
+        report_path = Path(directory) / "report.json"
+        report = {"report_path": str(report_path), "phase": "scale:1412", "requests": []}
+
+        with pytest.raises(soak.httpx.ReadTimeout):
+            soak.request(Client(), "/api/opportunities/page?country=Mexico", {}, report=report)
+
+        saved = json.loads(report_path.read_text(encoding="utf-8"))
+        assert "active_request" not in saved
+        assert saved["failed_request"]["method"] == "GET"
+        assert saved["failed_request"]["route"] == "/api/opportunities/page"
+        assert saved["failed_request"]["error_type"] == "ReadTimeout"
+        assert saved["last_measurement"]["container_current_mib"] == 115.9
+        assert saved["last_measurement"]["container_peak_mib"] == 129.2
+
+
+def test_soak_workflow_exposes_manual_smoke_without_schedules():
+    workflow_path = Path(__file__).parents[2] / ".github" / "workflows" / "render-free-memory-soak.yml"
+    workflow = yaml.load(workflow_path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+
+    assert set(workflow["on"]) == {"workflow_dispatch"}
+    inputs = workflow["on"]["workflow_dispatch"]["inputs"]
+    assert inputs["confirm_isolated_postgres"]["default"] == "no"
+    assert inputs["test_mode"]["options"] == ["smoke", "full"]
+    assert inputs["test_mode"]["default"] == "smoke"
+
+
+def test_smoke_mode_skips_scale_expansion_and_sustained_soak(monkeypatch):
+    class Response:
+        status_code = 200
+        headers = {"x-request-id": "synthetic-restart"}
+
+        @staticmethod
+        def json():
+            return {"opportunity_catalog": {"total_unique": 1412}}
+
+    seeded_sizes = []
+
+    def seed(size):
+        seeded_sizes.append(size)
+        return {"total": size}
+
+    def check_scale(size, _expected, report):
+        report["scale"].append({"size": size, "endpoints": {"all_smoke_probes": "passed"}})
+
+    monkeypatch.setattr(soak, "seed_database", seed)
+    monkeypatch.setattr(soak, "start_backend", lambda _image, report=None: None)
+    monkeypatch.setattr(soak, "check_scale", check_scale)
+    monkeypatch.setattr(soak, "capture_container_diagnostics", lambda *_args: None)
+    monkeypatch.setattr(soak, "record_last_measurement", lambda _report: None)
+    monkeypatch.setattr(soak, "run", lambda *_args, **_kwargs: "")
+    monkeypatch.setattr(soak, "request", lambda *_args, **_kwargs: (Response(), 0.01))
+    monkeypatch.setattr(soak, "memory_mib", lambda: 110.0)
+
+    with TemporaryDirectory(prefix="ir-memory-smoke-") as directory:
+        report_path = Path(directory) / "memory-soak-results.json"
+        monkeypatch.setattr(sys, "argv", [
+            "render_memory_soak.py", "--image", "synthetic-test-image", "--mode", "smoke",
+            "--sizes", "1412,5000,10000", "--soak-minutes", "30", "--report", str(report_path),
+        ])
+
+        assert soak.main() == 0
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+
+    assert seeded_sizes == [1412]
+    assert report["status"] == "passed"
+    assert report["smoke"] == {"status": "passed", "size": 1412}
+    assert "soak" not in report
+
+
+def test_container_diagnostics_keep_only_allowlisted_sanitized_sql_telemetry(monkeypatch):
+    memory = {
+        "rss_bytes": 104857600,
+        "peak_rss_bytes": 125829120,
+        "container_memory_bytes": 110100480,
+        "container_memory_limit_bytes": 536870912,
+        "container_memory_peak_bytes": 130023424,
+    }
+    line = (
+        "http_request request_id=synthetic-request code_version=abc method=GET "
+        "route=/api/stats?email=private@example.test status=200 duration_ms=5.0 "
+        "active_at_start=1 active_after=0 sql_queries=4 "
+        f"memory_before={memory} memory_after={memory} email=private@example.test"
+    )
+
+    def fake_run(command, **_kwargs):
+        if command[:2] == ["docker", "inspect"]:
+            return json.dumps([{
+                "State": {"Status": "running", "ExitCode": 0, "OOMKilled": False},
+                "RestartCount": 0,
+                "HostConfig": {"Memory": 536870912},
+            }])
+        if command[:2] == ["docker", "logs"]:
+            return line
+        if command[:4] == ["docker", "exec", soak.BACKEND_NAME, "cat"]:
+            return "Name: python\nVmRSS: 102400 kB\nVmHWM: 122880 kB\n"
+        return ""
+
+    monkeypatch.setattr(soak, "run", fake_run)
+    monkeypatch.setattr(soak, "memory_mib", lambda: 105.0)
+    monkeypatch.setattr(soak, "container_peak_mib", lambda: 124.0)
+    report = {
+        "phase": "scale:1412",
+        "requests": [{"request_id": "synthetic-request", "route": "/api/stats"}],
+    }
+
+    soak.capture_container_diagnostics(report, "after_scale:1412")
+
+    attempt = report["requests"][0]
+    assert attempt["sql_queries"] == 4
+    assert attempt["memory_before"]["rss_mib"] == 100.0
+    assert attempt["memory_before"]["cgroup_limit_mib"] == 512.0
+    assert report["last_measurement"]["process_rss_mib"] == 100.0
+    assert report["last_measurement"]["oom_killed"] is False
+    diagnostic = report["container_diagnostics"][0]
+    assert diagnostic["state"]["restart_count"] == 0
+    assert diagnostic["sanitized_container_logs"][0]["route"] == "/api/stats"
+    assert "private@example.test" not in json.dumps(diagnostic)
