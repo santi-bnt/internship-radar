@@ -10,16 +10,21 @@ from urllib.parse import parse_qs, urlsplit
 from fastapi.testclient import TestClient
 import pytest
 import yaml
-from sqlalchemy import delete, select
+from sqlalchemy import create_engine, delete, select
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
 
 from app.core.config import settings
 from app.db.init_db import init_db
-from app.db.session import SessionLocal
+from app.db.session import Base, SessionLocal, get_db
 from app.main import app
-from app.models import AuthorizedAccount, PublicOpportunity
+from app.models import AuthorizedAccount, PublicOpportunity, ResumeProfile
 from app.security import identity
 from app.services.shared_opportunities import _profile_evaluation
+from app.schemas.api import KospieAnalysisRead
+from app.services.kospie import DEFAULT_INTERESTS, DEFAULT_UNIVERSITIES, analyze_kospie_profile
 from scripts import render_memory_soak as soak
+from conftest import security_headers
 
 
 def _payload(token: str) -> dict:
@@ -210,6 +215,73 @@ def test_soak_failure_messages_redact_secrets_and_email_addresses():
     assert "password" not in message
 
 
+def test_synthetic_kospie_profile_satisfies_existing_validation_and_rejects_missing_location():
+    from types import SimpleNamespace
+
+    candidate, resume = soak.synthetic_kospie_profile()
+    config = SimpleNamespace(
+        selected_universities_json=list(DEFAULT_UNIVERSITIES),
+        primary_interests_json=list(DEFAULT_INTERESTS),
+    )
+    result = KospieAnalysisRead.model_validate(analyze_kospie_profile(resume, candidate, config))
+    assert len(result.selected_universities) == 3
+    assert len(result.recommended_skills) >= 8
+    assert len(result.recommended_projects) == 4
+
+    resume.location = ""
+    with pytest.raises(ValueError, match="Resume Profile requires location"):
+        analyze_kospie_profile(resume, candidate, config)
+
+
+def test_kospie_http_endpoint_reports_missing_location_and_accepts_complete_synthetic_profile():
+    owner = settings.primary_user_id
+    candidate, resume = soak.synthetic_kospie_profile()
+    candidate.owner_user_id = owner
+    resume.user_id = owner
+    resume.location = ""
+
+    test_engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(test_engine)
+    with Session(test_engine) as db:
+        db.add_all([candidate, resume])
+        db.commit()
+
+    def override_get_db():
+        with Session(test_engine) as db:
+            db.info["owner_user_id"] = owner
+            yield db
+
+    previous = app.dependency_overrides.get(get_db)
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        with TestClient(app, headers=security_headers()) as client:
+            invalid = client.post("/api/kospie/analyze")
+            assert invalid.status_code == 422
+            assert invalid.json() == {"detail": "Resume Profile requires location."}
+
+            with Session(test_engine) as db:
+                stored = db.scalar(select(ResumeProfile).where(ResumeProfile.user_id == owner))
+                assert stored is not None
+                stored.location = "Guadalajara, Jalisco, Mexico"
+                db.commit()
+
+            valid = client.post("/api/kospie/analyze")
+            assert valid.status_code == 200, valid.text
+            assert len(valid.json()["selected_universities"]) == 3
+            assert len(valid.json()["recommended_skills"]) >= 8
+            assert len(valid.json()["recommended_projects"]) == 4
+    finally:
+        if previous is None:
+            app.dependency_overrides.pop(get_db, None)
+        else:
+            app.dependency_overrides[get_db] = previous
+        test_engine.dispose()
+
+
 def test_soak_timeout_budgets_distinguish_normal_scoring_and_document_requests():
     assert soak.timeout_for("GET", "/api/applications").read == 15
     assert soak.timeout_for("GET", "/api/stats").read == 45
@@ -250,6 +322,34 @@ def test_tracked_request_records_method_route_timeout_and_completion():
         assert saved["requests"][0]["request_id"] == "synthetic-request"
         assert saved["requests"][0]["status"] == 200
         assert "ignored=private" not in report_path.read_text(encoding="utf-8")
+
+
+def test_http_error_report_keeps_sanitized_detail_but_drops_submitted_values():
+    class Response:
+        status_code = 422
+        headers = {"x-request-id": "synthetic-422"}
+
+        @staticmethod
+        def json():
+            return {"detail": [{
+                "loc": ["body", "email"], "msg": f"invalid value {soak.EMAIL_KOSPIE}",
+                "type": "value_error", "input": "private-input-must-not-be-kept",
+            }]}
+
+    class Client:
+        def request(self, *_args, **_kwargs):
+            return Response()
+
+    with TemporaryDirectory(prefix="ir-memory-http-error-") as directory:
+        report = {"report_path": str(Path(directory) / "report.json"), "phase": "kospie", "requests": []}
+        response, _ = soak.request(Client(), "/api/kospie/analyze", {}, method="POST", report=report)
+        assert response.status_code == 422
+        saved = json.loads(Path(report["report_path"]).read_text(encoding="utf-8"))
+        detail = saved["failed_request"]["error_detail"]
+        assert detail == [{"location": "body.email", "message": "invalid value [redacted]", "type": "value_error"}]
+        serialized = json.dumps(saved)
+        assert "private-input-must-not-be-kept" not in serialized
+        assert soak.EMAIL_KOSPIE not in serialized
 
 
 def test_tracked_timeout_persists_failed_endpoint_and_memory(monkeypatch):
