@@ -29,6 +29,7 @@ EMAIL_A = "memory-a@example.test"
 EMAIL_B = "memory-b@example.test"
 TEST_SECRET = "isolated-memory-soak-signing-secret"
 TEST_INTERNAL_SECRET = "isolated-memory-soak-internal-secret"
+TEST_TOKEN_TTL_SECONDS = 90
 
 
 def run(command: list[str], *, check: bool = True, capture: bool = True) -> str:
@@ -146,7 +147,7 @@ def seed_database(size: int) -> dict[str, int]:
 
 def identity_headers(email: str, owner: str) -> dict[str, str]:
     now = int(time.time())
-    payload = {"v": 1, "sub": owner, "email": email, "iat": now, "exp": now + 600,
+    payload = {"v": 1, "sub": owner, "email": email, "iat": now, "exp": now + TEST_TOKEN_TTL_SECONDS,
                "aud": "internship-radar-api", "purpose": "user_request", "nonce": f"soak-{now}-{owner}"}
     encoded = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode()).rstrip(b"=").decode()
     signature = base64.urlsafe_b64encode(hmac.new(TEST_SECRET.encode(), encoded.encode(), hashlib.sha256).digest()).rstrip(b"=").decode()
@@ -205,27 +206,66 @@ def container_peak_mib() -> float | None:
     return None
 
 
+def record_last_measurement(report: dict) -> None:
+    current = None
+    peak = None
+    try:
+        current = round(memory_mib(), 1)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        pass
+    try:
+        value = container_peak_mib()
+        peak = round(value, 1) if value is not None else None
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        pass
+    report["last_measurement"] = {
+        "phase": report.get("phase", "unknown"),
+        "captured_at": datetime.now(timezone.utc).isoformat(),
+        "container_current_mib": current,
+        "container_peak_mib": peak,
+    }
+
+
+def safe_error(exc: Exception) -> dict[str, str]:
+    message = str(exc)[:2000]
+    for value in (TEST_SECRET, TEST_INTERNAL_SECRET, EMAIL_A, EMAIL_B, OWNER_A, OWNER_B):
+        message = message.replace(value, "[redacted]")
+    message = re.sub(
+        r"(?i)(postgres(?:ql)?(?:\+[a-z0-9_]+)?://)[^\s/@]+:[^\s/@]+@",
+        r"\1[redacted]@",
+        message,
+    )
+    message = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "[email]", message)
+    return {"type": type(exc).__name__, "message": message}
+
+
 def request(client: httpx.Client, path: str, headers: dict[str, str]) -> tuple[httpx.Response, float]:
     started = time.perf_counter()
     response = client.get(f"{BASE_URL}{path}", headers=headers, timeout=90)
     return response, time.perf_counter() - started
 
 
-def check_scale(size: int, expected: dict[str, int]) -> dict:
+def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
     results = {"size": size, "endpoints": {}, "max_memory_mib": memory_mib()}
-    headers_a, headers_b = identity_headers(EMAIL_A, OWNER_A), identity_headers(EMAIL_B, OWNER_B)
     with httpx.Client() as client:
         for path, key in (("/api/stats", "stats"), ("/api/opportunities/page?country=Mexico&page_size=24", "mexico"),
                           ("/api/opportunities/page?q=Guadalajara&country=Mexico&page_size=24", "guadalajara"),
                           ("/api/opportunities/page?country=United%20States&page_size=24", "united_states"),
                           ("/api/opportunities/page?country=Canada&page_size=24", "canada"),
                           ("/api/opportunities/page?program_type=Research%20Internship&page_size=24", "research")):
-            response, elapsed = request(client, path, headers_a)
+            response, elapsed = request(client, path, identity_headers(EMAIL_A, OWNER_A))
             if response.status_code != 200:
+                report["failed_request"] = {
+                    "route": path.split("?", 1)[0],
+                    "status": response.status_code,
+                    "request_id": response.headers.get("x-request-id"),
+                }
+                record_last_measurement(report)
                 raise RuntimeError(f"Isolated {key} request failed with {response.status_code}.")
             data = response.json()
             results["endpoints"][key] = {"latency_ms": round(elapsed * 1000, 1), "request_id": response.headers.get("x-request-id")}
             results["max_memory_mib"] = max(results["max_memory_mib"], memory_mib())
+            record_last_measurement(report)
             if key == "stats":
                 summary = data["opportunity_catalog"]
                 if summary["total_unique"] != size or summary["by_country"].get("Mexico") != expected["Mexico"]:
@@ -240,8 +280,8 @@ def check_scale(size: int, expected: dict[str, int]) -> dict:
                     raise RuntimeError(f"{key} total {data['total']} != expected {expected_count} at size {size}.")
             elif key == "research" and data["total"] != expected["research"]:
                 raise RuntimeError(f"Research total {data['total']} != expected {expected['research']} at size {size}.")
-        first = client.get(f"{BASE_URL}/api/opportunities/page?q=Robotics%20Embedded%20Internship&page_size=1", headers=headers_a)
-        second = client.get(f"{BASE_URL}/api/opportunities/page?q=Robotics%20Embedded%20Internship&page_size=1", headers=headers_b)
+        first = client.get(f"{BASE_URL}/api/opportunities/page?q=Robotics%20Embedded%20Internship&page_size=1", headers=identity_headers(EMAIL_A, OWNER_A))
+        second = client.get(f"{BASE_URL}/api/opportunities/page?q=Robotics%20Embedded%20Internship&page_size=1", headers=identity_headers(EMAIL_B, OWNER_B))
         if first.status_code != 200 or second.status_code != 200:
             raise RuntimeError("Profile-specific scoring request failed.")
         first_score = first.json()["items"][0]["fit_score"]
@@ -249,14 +289,14 @@ def check_scale(size: int, expected: dict[str, int]) -> dict:
         if first_score == second_score:
             raise RuntimeError("Different synthetic profiles unexpectedly received identical scores.")
         results["profile_scores"] = {"owner_a": first_score, "owner_b": second_score}
-        favorite_a = client.get(f"{BASE_URL}/api/opportunities/page?favorite=true&page_size=5", headers=headers_a)
-        favorite_b = client.get(f"{BASE_URL}/api/opportunities/page?favorite=true&page_size=5", headers=headers_b)
+        favorite_a = client.get(f"{BASE_URL}/api/opportunities/page?favorite=true&page_size=5", headers=identity_headers(EMAIL_A, OWNER_A))
+        favorite_b = client.get(f"{BASE_URL}/api/opportunities/page?favorite=true&page_size=5", headers=identity_headers(EMAIL_B, OWNER_B))
         if favorite_a.status_code != 200 or favorite_b.status_code != 200 or favorite_a.json()["total"] != 1 or favorite_b.json()["total"] != 0:
             raise RuntimeError("Shared catalog favorite isolation failed.")
         results["favorite_isolation"] = "passed"
         note_update = client.put(
             f"{BASE_URL}/api/opportunities/-1",
-            headers=headers_a,
+            headers=identity_headers(EMAIL_A, OWNER_A),
             json={
                 "program": "Robotics Embedded Internship",
                 "organization": "Synthetic Company 0",
@@ -266,51 +306,58 @@ def check_scale(size: int, expected: dict[str, int]) -> dict:
         )
         owner_b_view = client.get(
             f"{BASE_URL}/api/opportunities/page?q=Robotics%20Embedded%20Internship&page_size=1",
-            headers=headers_b,
+            headers=identity_headers(EMAIL_B, OWNER_B),
         )
         if note_update.status_code != 200 or owner_b_view.status_code != 200 or owner_b_view.json()["items"][0].get("notes"):
             raise RuntimeError("Shared catalog notes were not isolated by user.")
-        applied = client.post(f"{BASE_URL}/api/opportunities/-1/applied", headers=headers_a)
-        apps_a = client.get(f"{BASE_URL}/api/applications", headers=headers_a)
-        apps_b = client.get(f"{BASE_URL}/api/applications", headers=headers_b)
+        applied = client.post(f"{BASE_URL}/api/opportunities/-1/applied", headers=identity_headers(EMAIL_A, OWNER_A))
+        apps_a = client.get(f"{BASE_URL}/api/applications", headers=identity_headers(EMAIL_A, OWNER_A))
+        apps_b = client.get(f"{BASE_URL}/api/applications", headers=identity_headers(EMAIL_B, OWNER_B))
         if applied.status_code != 200 or apps_a.status_code != 200 or apps_b.status_code != 200 or len(apps_a.json()) != 1 or apps_b.json():
             raise RuntimeError("Shared opportunity application isolation failed.")
         results["notes_and_applications_isolation"] = "passed"
         with ThreadPoolExecutor(max_workers=2) as pool:
-            futures = [pool.submit(client.get, f"{BASE_URL}/api/opportunities/page?country=Mexico&page_size=12", headers=headers) for headers in (headers_a, headers_b)]
+            futures = [
+                pool.submit(
+                    client.get,
+                    f"{BASE_URL}/api/opportunities/page?country=Mexico&page_size=12",
+                    headers=identity_headers(email, owner),
+                )
+                for email, owner in ((EMAIL_A, OWNER_A), (EMAIL_B, OWNER_B))
+            ]
             concurrent = [future.result() for future in futures]
         if any(response.status_code != 200 for response in concurrent):
             raise RuntimeError("Concurrent requests for different users failed.")
         results["concurrent_users"] = "passed"
         for path in ("/api/resume-studio/analysis?profile_id=general", "/api/best-resume/analysis"):
-            response = client.get(f"{BASE_URL}{path}", headers=headers_a)
+            response = client.get(f"{BASE_URL}{path}", headers=identity_headers(EMAIL_A, OWNER_A))
             if response.status_code != 200:
                 raise RuntimeError(f"Synthetic user feature probe failed for {path.split('?')[0]} with {response.status_code}.")
-        kospie = client.post(f"{BASE_URL}/api/kospie/analyze", headers=headers_a)
+        kospie = client.post(f"{BASE_URL}/api/kospie/analyze", headers=identity_headers(EMAIL_A, OWNER_A))
         if kospie.status_code != 200:
             raise RuntimeError(f"Synthetic KOSPIE analysis failed with {kospie.status_code}.")
         results["resume_studio_best_resume_kospie_applications"] = "passed"
         if size == 1412:
-            studio = client.post(f"{BASE_URL}/api/resume-studio/resumes", headers=headers_a)
+            studio = client.post(f"{BASE_URL}/api/resume-studio/resumes", headers=identity_headers(EMAIL_A, OWNER_A))
             studio_pdf_url = studio.json().get("pdf_url") if studio.status_code == 200 else None
-            studio_pdf = client.get(f"{BASE_URL}{studio_pdf_url}", headers=headers_a) if studio_pdf_url else None
+            studio_pdf = client.get(f"{BASE_URL}{studio_pdf_url}", headers=identity_headers(EMAIL_A, OWNER_A)) if studio_pdf_url else None
             if not studio_pdf or studio_pdf.status_code != 200 or not studio_pdf.content.startswith(b"%PDF"):
                 raise RuntimeError("Synthetic Resume Studio PDF generation/download failed.")
 
-            best = client.post(f"{BASE_URL}/api/best-resume/versions", headers=headers_a)
+            best = client.post(f"{BASE_URL}/api/best-resume/versions", headers=identity_headers(EMAIL_A, OWNER_A))
             if best.status_code != 200:
                 raise RuntimeError(f"Synthetic Best Resume generation failed with {best.status_code}.")
             deadline = time.monotonic() + 120
             best_version = best.json()
             while best_version.get("status") in {"queued", "generating"} and time.monotonic() < deadline:
                 time.sleep(1)
-                history = client.get(f"{BASE_URL}/api/best-resume/versions", headers=headers_a)
+                history = client.get(f"{BASE_URL}/api/best-resume/versions", headers=identity_headers(EMAIL_A, OWNER_A))
                 if history.status_code != 200 or not history.json():
                     raise RuntimeError("Synthetic Best Resume generation history is unavailable.")
                 best_version = history.json()[0]
             if best_version.get("status") != "compiled" or not best_version.get("pdf_url"):
                 raise RuntimeError("Synthetic Best Resume did not finish PDF generation.")
-            best_pdf = client.get(f"{BASE_URL}{best_version['pdf_url']}", headers=headers_a)
+            best_pdf = client.get(f"{BASE_URL}{best_version['pdf_url']}", headers=identity_headers(EMAIL_A, OWNER_A))
             if best_pdf.status_code != 200 or not best_pdf.content.startswith(b"%PDF"):
                 raise RuntimeError("Synthetic Best Resume PDF download failed.")
             results["resume_studio_and_best_resume_pdf"] = "passed"
@@ -330,13 +377,13 @@ def run_soak(minutes: int, report: dict) -> None:
     country_paths = ("Mexico", "United%20States", "Canada")
     while time.monotonic() < deadline:
         owner, email = (OWNER_A, EMAIL_A) if cycle % 2 == 0 else (OWNER_B, EMAIL_B)
-        headers = identity_headers(email, owner)
         with httpx.Client() as client:
             for path in ("/api/stats", f"/api/opportunities/page?country={country_paths[cycle % 3]}&page_size=24", "/api/jobs?page_size=10"):
-                response, _ = request(client, path, headers)
+                response, _ = request(client, path, identity_headers(email, owner))
                 if response.status_code != 200:
                     raise RuntimeError(f"Soak request failed: status={response.status_code}, route={path.split('?')[0]}.")
                 samples.append(memory_mib())
+                record_last_measurement(report)
         cycle += 1
         time.sleep(min(30, max(0, deadline - time.monotonic())))
     if not samples:
@@ -366,13 +413,28 @@ def main() -> int:
     parser.add_argument("--soak-minutes", type=int, default=30)
     parser.add_argument("--report", default="memory-soak-results.json")
     args = parser.parse_args()
-    report: dict = {"database": "isolated PostgreSQL service", "container_memory_limit_mib": 512, "started_at": datetime.now(timezone.utc).isoformat(), "scale": []}
+    report: dict = {
+        "database": "isolated PostgreSQL service",
+        "container_memory_limit_mib": 512,
+        "started_at": datetime.now(timezone.utc).isoformat(),
+        "status": "running",
+        "phase": "initialize",
+        "scale": [],
+    }
+    exit_code = 0
     try:
         for size in (int(item) for item in args.sizes.split(",")):
+            report["phase"] = f"seed:{size}"
+            report["active_size"] = size
             expected = seed_database(size)
+            report["phase"] = f"start_backend:{size}"
             start_backend(args.image)
-            report["scale"].append(check_scale(size, expected))
+            report["phase"] = f"scale:{size}"
+            report["scale"].append(check_scale(size, expected, report))
+            report.pop("active_size", None)
+        report["phase"] = "soak"
         run_soak(args.soak_minutes, report)
+        report["phase"] = "restart"
         run(["docker", "restart", BACKEND_NAME])
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline:
@@ -396,11 +458,31 @@ def main() -> int:
                 matching = next((line for line in logs.splitlines() if f"request_id={request_id}" in line and "http_request" in line), "")
                 match = re.search(r"sql_queries=(\d+)", matching)
                 endpoint["sql_queries"] = int(match.group(1)) if match else None
-        Path(args.report).write_text(json.dumps(report, indent=2), encoding="utf-8")
-        print(json.dumps(report, indent=2))
-        return 0
+        report["status"] = "passed"
+        report["phase"] = "complete"
+    except Exception as exc:
+        report["status"] = "failed"
+        report["error"] = safe_error(exc)
+        exit_code = 1
     finally:
-        run(["docker", "rm", "-f", BACKEND_NAME], check=False)
+        record_last_measurement(report)
+        try:
+            run(["docker", "rm", "-f", BACKEND_NAME], check=False)
+            report["cleanup"] = {"container_removed": True}
+        except Exception as exc:
+            report["cleanup"] = {"container_removed": False, "error": safe_error(exc)}
+            exit_code = 1
+        report["completed_at"] = datetime.now(timezone.utc).isoformat()
+        try:
+            output = json.dumps(report, indent=2)
+            destination = Path(args.report)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_text(output, encoding="utf-8")
+            print(output)
+        except OSError as exc:
+            print(f"Could not write benchmark report: {safe_error(exc)['message']}", file=sys.stderr)
+            exit_code = 1
+    return exit_code
 
 
 if __name__ == "__main__":
