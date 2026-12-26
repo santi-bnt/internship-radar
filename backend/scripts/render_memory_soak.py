@@ -517,6 +517,11 @@ def selected_sizes(mode: str, configured: str) -> list[int]:
     return [int(item) for item in configured.split(",")]
 
 
+def public_opportunity_api_id(database_id: int) -> int:
+    """Public catalog IDs use the negative namespace to distinguish private jobs."""
+    return -int(database_id)
+
+
 def persist_report(report: dict) -> None:
     with _REPORT_WRITE_LOCK:
         destination_value = report.get("report_path")
@@ -731,14 +736,22 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
             if incremental_result.get("completed") != 2 or incremental_result.get("failed"):
                 raise RuntimeError(f"New opportunity was not evaluated incrementally for both profiles: {incremental_result}")
             incremental_scores = []
+            expected_api_id = public_opportunity_api_id(incremental_id)
+            returned_api_ids = []
             for email, owner in ((EMAIL_A, OWNER_A), (EMAIL_B, OWNER_B)):
                 evaluated, _ = request(client, incremental_query, identity_headers(email, owner), report=report)
                 items = evaluated.json().get("items", []) if evaluated.status_code == 200 else []
-                if len(items) != 1 or items[0].get("id") != incremental_id:
-                    raise RuntimeError("Incremental evaluation did not preserve the new shared opportunity identity.")
+                returned_api_ids.append(items[0].get("id") if len(items) == 1 else None)
+                if len(items) != 1 or items[0].get("id") != expected_api_id:
+                    raise RuntimeError(
+                        "Incremental evaluation returned an unexpected public opportunity identity: "
+                        f"expected_api_id={expected_api_id}, returned_api_ids={returned_api_ids}."
+                    )
                 incremental_scores.append(items[0].get("fit_score"))
             results["incremental_evaluation"] = {
-                "new_opportunity_id": incremental_id,
+                "new_opportunity_database_id": incremental_id,
+                "new_opportunity_api_id": expected_api_id,
+                "returned_api_ids": returned_api_ids,
                 "completed": incremental_result["completed"],
                 "owner_a_score": incremental_scores[0],
                 "owner_b_score": incremental_scores[1],

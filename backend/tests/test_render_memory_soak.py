@@ -516,6 +516,11 @@ def test_smoke_mode_skips_scale_expansion_and_sustained_soak(monkeypatch):
     assert "soak" not in report
 
 
+def test_shared_catalog_database_ids_use_public_api_identity_namespace():
+    assert soak.public_opportunity_api_id(1) == -1
+    assert soak.public_opportunity_api_id(14_122) == -14_122
+
+
 def test_full_benchmark_flow_handles_all_simulated_http_responses(monkeypatch, capsys):
     class Response:
         status_code = 200
