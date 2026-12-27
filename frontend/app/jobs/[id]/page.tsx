@@ -213,7 +213,8 @@ export default function JobDetailPage() {
   if (error && !job) return <div className="notice error">{error}</div>;
   if (!job) return <div className="empty-state">Loading job analysis…</div>;
 
-  const analysis = job.analysis;
+  const currentEvaluation = job.current_profile_evaluation;
+  const analysis = currentEvaluation ? null : job.analysis;
   const demoJob = isDemoJob(job);
   const applicationUrl = jobApplicationUrl(job);
   const postingUrl = applicationUrl || job.posting_url || job.original_source_url;
@@ -224,7 +225,7 @@ export default function JobDetailPage() {
         <div>
           <div className="detail-status">
             <StatusBadge value={displayedJobAction(job)} />
-            {analysis && <EligibilityBadge value={analysis.eligibility_status} />}
+            {(currentEvaluation || analysis) && <EligibilityBadge value={currentEvaluation?.eligibility_status ?? analysis?.eligibility_status ?? "UNKNOWN"} />}
             {job.force_apply_now_available && (
               <span className="priority-pill">Apply Now · manual override</span>
             )}
@@ -242,7 +243,10 @@ export default function JobDetailPage() {
             <span>{job.remote_type}</span>
             <span>Remote scope: {job.remote_scope.replaceAll("_", " ")}</span>
             <span>Can work from Mexico: {job.can_work_from_mexico}</span>
-            <span>Last verified: {job.last_verified_at ? formatDate(job.last_verified_at) : "Not yet"}</span>
+            <span>Publication: {currentEvaluation ? job.current_publication_status ?? "Unknown" : job.official_status}</span>
+            <span>Last verified: {currentEvaluation
+              ? job.current_publication_checked_at ? formatDate(job.current_publication_checked_at) : "Not yet"
+              : job.last_verified_at ? formatDate(job.last_verified_at) : "Not yet"}</span>
             {job.duration && <span>{job.duration}</span>}
           </div>
         </div>
@@ -431,18 +435,32 @@ export default function JobDetailPage() {
           </section>
 
           <section className="side-panel score-panel">
-            <div className="overall-score">
-              <span>Effective score</span>
-              <strong>{Math.round(analysis?.effective_score ?? analysis?.overall_score ?? 0)}</strong>
-            </div>
-            <ScoreBar label="Technical" value={analysis?.technical_score ?? 0} />
-            <ScoreBar label="Academic" value={analysis?.academic_score ?? 0} />
-            <ScoreBar label="Eligibility" value={analysis?.eligibility_score ?? 0} />
-            <ScoreBar label="Level" value={analysis?.level_score ?? 0} />
-            <ScoreBar label="Logistics" value={analysis?.logistics_score ?? 0} />
-            <ScoreBar label="Freshness" value={analysis?.freshness_score ?? 0} />
-            {Boolean(analysis?.remote_eligibility_bonus) && <p className="score-explanation">Eligible remote/logistics bonus: +{analysis?.remote_eligibility_bonus}</p>}
-            <p className="score-explanation">{analysis?.explanation}</p>
+            {currentEvaluation ? (
+              <>
+                <div className="overall-score">
+                  <span>Current profile score · public-score-v3</span>
+                  <strong>{currentEvaluation.score === null ? "Pending" : Math.round(currentEvaluation.score)}</strong>
+                </div>
+                <EligibilityBadge value={currentEvaluation.eligibility_status} />
+                <StatusBadge value={currentEvaluation.recommendation} />
+                {currentEvaluation.reasons.map((reason) => <p className="score-explanation" key={reason}>{reason}</p>)}
+              </>
+            ) : (
+              <>
+                <div className="overall-score">
+                  <span>Effective score</span>
+                  <strong>{Math.round(analysis?.effective_score ?? analysis?.overall_score ?? 0)}</strong>
+                </div>
+                <ScoreBar label="Technical" value={analysis?.technical_score ?? 0} />
+                <ScoreBar label="Academic" value={analysis?.academic_score ?? 0} />
+                <ScoreBar label="Eligibility" value={analysis?.eligibility_score ?? 0} />
+                <ScoreBar label="Level" value={analysis?.level_score ?? 0} />
+                <ScoreBar label="Logistics" value={analysis?.logistics_score ?? 0} />
+                <ScoreBar label="Freshness" value={analysis?.freshness_score ?? 0} />
+                {Boolean(analysis?.remote_eligibility_bonus) && <p className="score-explanation">Eligible remote/logistics bonus: +{analysis?.remote_eligibility_bonus}</p>}
+                <p className="score-explanation">{analysis?.explanation}</p>
+              </>
+            )}
           </section>
 
           <section className="side-panel application-panel">

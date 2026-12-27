@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { countryGroup, emptyOpportunity, filterOpportunities, Opportunity, safeWebsite } from "../lib/opportunities";
+import { countryGroup, emptyOpportunity, filterOpportunities, isGuadalajaraMetro, Opportunity, safeWebsite } from "../lib/opportunities";
 
 const make = (changes: Partial<Opportunity>): Opportunity => ({...emptyOpportunity, id: 1, program: "Robotics SURF", organization: "Purdue", fit_score: 80, fit_reasons: [], created_at: "2026-10-01", updated_at: "2026-11-01", ...changes});
 const values = [make({country: "United States", notes: "International J1", research_areas: ["Robotics"], deadline: "2026-12-15", priority: "Very High", funding: ["Stipend"]}), make({id: 2, program: "McGill SURE", organization: "McGill", country: "Canada", fit_score: 70, professor: "Professor Montréal", deadline: null, priority: "High", favorite: true}), make({id: 3, program: "EPFL E3", organization: "EPFL", country: "Switzerland", fit_score: 90, research_areas: ["Robotics"], deadline: "2026-11-01", status: "Applying"})];
@@ -47,5 +47,12 @@ describe("saved opportunity search", () => {
     expect(filterOpportunities([guadalajara, tlaquepaque], "", {country: "Mexico"}, "Best Match").map(o => o.id)).toEqual([20, 21]);
     expect(filterOpportunities([guadalajara, tlaquepaque], "Guadalajara", {}, "Best Match").map(o => o.id)).toEqual([20]);
     expect(filterOpportunities([guadalajara, tlaquepaque], "", {profile_eligibility: "ELIGIBLE"}, "Best Match").map(o => o.id)).toEqual([20]);
+  });
+  it("labels only explicit Guadalajara metro municipalities, not all of Jalisco", () => {
+    expect(isGuadalajaraMetro("Guadalajara, Jalisco, Mexico")).toBe(true);
+    expect(isGuadalajaraMetro("Tonalá, Jalisco")).toBe(true);
+    expect(isGuadalajaraMetro("Tlajomulco de Zúñiga")).toBe(true);
+    expect(isGuadalajaraMetro("Puerto Vallarta, Jalisco, Mexico")).toBe(false);
+    expect(isGuadalajaraMetro("Jalisco, Mexico")).toBe(false);
   });
 });

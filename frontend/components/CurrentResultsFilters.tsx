@@ -23,7 +23,7 @@ export function CurrentResultsFilters({
     <section className="current-result-filters" aria-label="Filter current results">
       <div className="current-filter-title">
         <Filter size={16} />
-        <div><strong>Filters</strong><span>These filters apply to the shared, deduplicated Priority queue. Search-run results below remain scoped to saved jobs.</span></div>
+        <div><strong>Filters</strong><span>These filters apply to the deduplicated public and private opportunity view, Priority queue, and main table.</span></div>
       </div>
       <div className="current-filter-controls">
         <input
@@ -45,10 +45,19 @@ export function CurrentResultsFilters({
           <option value="">Any work model</option><option value="Remote">Remote</option><option value="Hybrid">Hybrid</option><option value="On-site">On-site</option>
         </select>
         <select aria-label="Eligibility filter" value={value.eligibility} onChange={(event) => onChange({ ...value, eligibility: event.target.value })}>
-          <option value="">Any eligibility</option><option value="ELIGIBLE">Eligible</option><option value="LIKELY_ELIGIBLE">Likely eligible</option><option value="UNKNOWN">Unknown</option>
+          <option value="">Any eligibility</option><option value="ELIGIBLE">Eligible</option><option value="LIKELY_ELIGIBLE">Likely eligible</option><option value="UNKNOWN">Unknown</option><option value="LIKELY_INELIGIBLE">Likely ineligible</option><option value="NOT_ELIGIBLE">Not eligible</option>
         </select>
         <select aria-label="Posted date filter" value={value.date} onChange={(event) => onChange({ ...value, date: event.target.value })}>
           <option>Any date</option><option>Last 24 hours</option><option>Last 3 days</option><option>Last 7 days</option><option>Last 14 days</option><option>Last 30 days</option>
+        </select>
+        <select aria-label="Country filter" value={value.country} onChange={(event) => onChange({ ...value, country: event.target.value })}>
+          <option value="">Any country</option><option value="Mexico">Mexico</option><option value="United States">United States</option><option value="Canada">Canada</option>
+        </select>
+        <select aria-label="Metro area filter" value={value.metroArea} onChange={(event) => onChange({ ...value, metroArea: event.target.value })}>
+          <option value="">Any metro area</option><option value="Guadalajara ZMG">Guadalajara ZMG</option>
+        </select>
+        <select aria-label="Opportunity category filter" value={value.category} onChange={(event) => onChange({ ...value, category: event.target.value })}>
+          <option value="">Industry and Research</option><option value="Industry Internship">Industry</option><option value="Research Internship">Research</option>
         </select>
         {active && <button className="button ghost" type="button" onClick={() => onChange({ ...EMPTY_CURRENT_FILTERS })}><RotateCcw size={14} /> Reset</button>}
       </div>

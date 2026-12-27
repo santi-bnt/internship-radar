@@ -9,6 +9,7 @@ import unicodedata
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass
+from functools import lru_cache
 
 from sqlalchemy import String, and_, case, func, inspect, or_, select, text
 from sqlalchemy.orm import Session
@@ -105,11 +106,7 @@ def _public_filter_statement(filters: dict[str, str] | None):
     normalized_location = _sql_fold(PublicOpportunity.location)
     guadalajara_fallback = and_(
         normalized_country.in_(("", "unknown", "unspecified")),
-        or_(
-            normalized_location.like("%guadalajara%"),
-            normalized_location.like("%jalisco%"),
-            normalized_location.like("%, mexico%"),
-        ),
+        or_(normalized_location.like("%, mexico%"), *(_metro_location_predicates(normalized_location))),
     )
     if country == "Mexico":
         statement = statement.where(or_(normalized_country.in_(("mexico", "méxico", "mx")), guadalajara_fallback))
@@ -125,6 +122,8 @@ def _public_filter_statement(filters: dict[str, str] | None):
             "canada", "ca", *sorted(_EUROPE_COUNTRIES),
         )
         statement = statement.where(~normalized_country.in_(known_groups), ~guadalajara_fallback)
+    if selected.get("metro_area") == "Guadalajara ZMG":
+        statement = statement.where(or_(*_metro_location_predicates(normalized_location)))
     category = selected.get("program_type", "")
     if category == "Research Internship":
         statement = statement.where(func.lower(PublicOpportunity.category) == "research")
@@ -133,6 +132,14 @@ def _public_filter_statement(filters: dict[str, str] | None):
     elif category == "Fellowship":
         statement = statement.where(func.lower(PublicOpportunity.category) == "ai_fellowship")
     return statement
+
+
+def _metro_location_predicates(normalized_location):
+    # Explicit ZMG municipalities only. A generic mention of Jalisco does not
+    # imply Guadalajara, which avoids classifying Puerto Vallarta as metro.
+    return tuple(normalized_location.like(f"%{name}%") for name in (
+        "guadalajara", "zapopan", "tlaquepaque", "tonala", "tlajomulco", "el salto",
+    ))
 
 
 def _sql_fold(value):
@@ -485,7 +492,106 @@ def _as_dashboard_row(
         provenance={"kind": "shared_public_catalog", "verified_on": row.evidence_checked_at.isoformat() if row.evidence_checked_at else None, "urls": [row.evidence_url] if row.evidence_url else [], "note": row.status},
         materialized_job_id=record.materialized_job_id if record else None,
     )
+    value["priority_reasons"] = _priority_reasons(value, row=row)
     return value
+
+
+@lru_cache(maxsize=1)
+def _priority_target_company_names() -> frozenset[str]:
+    from app.services.target_companies import ALIASES, HIGH_PRIORITY, TARGET_COMPANY_SEED
+    names = set(HIGH_PRIORITY)
+    names.update(*TARGET_COMPANY_SEED.values())
+    for canonical, aliases in ALIASES.items():
+        if canonical in names:
+            names.update(aliases)
+    return frozenset(names)
+
+
+def _priority_rank(item: dict) -> int:
+    evaluation = item.get("profile_evaluation") or {}
+    eligibility = evaluation.get("eligibility_status") or (item.get("analysis") or {}).get("eligibility_status")
+    rank = {"ELIGIBLE": 5, "LIKELY_ELIGIBLE": 3, "UNKNOWN": 1}.get(eligibility, 0)
+    score = evaluation.get("score", item.get("fit_score"))
+    rank += 3 if score is not None and score >= 85 else 2 if score is not None and score >= 70 else 1 if score is not None else 0
+    company = str(item.get("organization") or item.get("company") or "")
+    rank += 2 if company in _priority_target_company_names() else 0
+    rank += {"Very High": 8, "High": 5, "Medium": 2, "Low": 0}.get(item.get("priority"), 0)
+    deadline_value = item.get("deadline") or item.get("deadline_at") or item.get("application_deadline")
+    try:
+        deadline = datetime.fromisoformat(str(deadline_value).replace("Z", "+00:00")).date()
+        days = (deadline - datetime.now(timezone.utc).date()).days
+        rank += 4 if 0 <= days <= 7 else 2 if 0 <= days <= 14 else 0
+    except (TypeError, ValueError):
+        pass
+    checked = (item.get("provenance") or {}).get("verified_on") or item.get("last_verified_at")
+    try:
+        checked_at = datetime.fromisoformat(str(checked).replace("Z", "+00:00"))
+        if checked_at.tzinfo is None:
+            checked_at = checked_at.replace(tzinfo=timezone.utc)
+        age = datetime.now(timezone.utc) - checked_at
+        rank += 2 if age <= MAX_OPEN_EVIDENCE_AGE and str(item.get("status", "")).casefold() in {"open", "active"} else 0
+    except (TypeError, ValueError):
+        pass
+    posted = item.get("posted_at") or item.get("official_posted_at") or item.get("created_at")
+    try:
+        posted_at = datetime.fromisoformat(str(posted).replace("Z", "+00:00"))
+        if posted_at.tzinfo is None:
+            posted_at = posted_at.replace(tzinfo=timezone.utc)
+        if datetime.now(timezone.utc) - posted_at <= timedelta(days=14):
+            rank += 1
+    except (TypeError, ValueError):
+        pass
+    if str(item.get("application_status") or item.get("status") or "").casefold() == "applied":
+        rank -= 5
+    if item.get("is_priority_pinned"):
+        rank += 8
+    return rank
+
+
+def _priority_reasons(item: dict, *, row: PublicOpportunity | None = None) -> list[str]:
+    evaluation = item.get("profile_evaluation") or {}
+    eligibility = evaluation.get("eligibility_status") or (item.get("analysis") or {}).get("eligibility_status")
+    reasons: list[str] = []
+    if eligibility == "ELIGIBLE":
+        reasons.append("Eligibility confirmed")
+    elif eligibility == "LIKELY_ELIGIBLE":
+        reasons.append("Likely eligible")
+    score = evaluation.get("score", item.get("fit_score"))
+    if score is not None and score >= 85:
+        reasons.append("Strong current profile match")
+    elif score is not None and score >= 70:
+        reasons.append("Good current profile match")
+    company = str(item.get("organization") or item.get("company") or "")
+    if company in _priority_target_company_names() or item.get("is_target_company"):
+        reasons.append("Target company")
+    if item.get("priority") in {"Very High", "High"}:
+        reasons.append("Marked high priority")
+    deadline_value = row.deadline if row is not None else item.get("deadline") or item.get("deadline_at") or item.get("application_deadline")
+    try:
+        deadline = deadline_value if hasattr(deadline_value, "year") else datetime.fromisoformat(str(deadline_value).replace("Z", "+00:00")).date()
+        if hasattr(deadline, "date"):
+            deadline = deadline.date()
+        days = (deadline - datetime.now(timezone.utc).date()).days
+        if 0 <= days <= 7:
+            reasons.append("Deadline within 7 days")
+        elif 0 <= days <= 14:
+            reasons.append("Deadline within 14 days")
+    except (TypeError, ValueError):
+        pass
+    checked = row.evidence_checked_at if row is not None else (item.get("provenance") or {}).get("verified_on") or item.get("last_verified_at")
+    try:
+        checked_at = checked if isinstance(checked, datetime) else datetime.fromisoformat(str(checked).replace("Z", "+00:00"))
+        if checked_at.tzinfo is None:
+            checked_at = checked_at.replace(tzinfo=timezone.utc)
+        if datetime.now(timezone.utc) - checked_at <= MAX_OPEN_EVIDENCE_AGE:
+            reasons.append("Recent official verification")
+    except (TypeError, ValueError):
+        pass
+    if item.get("is_priority_pinned"):
+        reasons.insert(0, "Pinned by you")
+    if str(item.get("application_status") or item.get("status") or "").casefold() == "applied":
+        reasons.append("Already applied")
+    return reasons[:4] or ["Current evaluation needs review"]
 
 
 def _align_private_scores_with_catalog(
@@ -569,11 +675,44 @@ def _align_private_scores_with_catalog(
             "fit_reasons": evaluation_view["reasons"],
             "compatibility_level": "Unknown" if score is None else "Strong" if score >= 75 else "Partial" if score >= 50 else "Low",
             "profile_evaluation": evaluation_view,
+            "current_publication_status": (
+                "Open" if public_status in {"open", "active"} and evidence_source and _evidence_is_current(checked_at)
+                else "Closed" if public_status in {"closed", "expired"}
+                else "Unknown"
+            ),
+            "current_publication_checked_at": checked_at,
         }
         if value.get("status") == "Open" and public_status in {"open", "active"} and not (evidence_source and _evidence_is_current(checked_at)):
             value["status"] = "Unknown"
         aligned.append(value)
     return aligned
+
+
+def current_profile_evaluations_for_jobs(db: Session, owner: str, jobs: list[Job]) -> dict[int, dict]:
+    """Return v3 evaluations for owner jobs that dedupe to a public catalog row.
+
+    This is a response overlay only: it never updates the private JobAnalysis
+    snapshot or copies a private job into the shared catalog.
+    """
+    if not jobs:
+        return {}
+    profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == owner))
+    resume = db.scalar(select(ResumeProfile).where(ResumeProfile.user_id == owner))
+    expected_profile = profile_version(profile, resume)
+    snapshots = [{
+        "id": job.id,
+        "official_url": job.canonical_official_url or job.research_url or job.apply_url or job.source_url,
+        "status": job.official_status,
+    } for job in jobs]
+    aligned = _align_private_scores_with_catalog(db, owner, snapshots, expected_profile)
+    return {
+        int(item["id"]): {
+            "evaluation": item.get("profile_evaluation"),
+            "publication_status": item.get("current_publication_status", "Unknown"),
+            "publication_checked_at": item.get("current_publication_checked_at"),
+        }
+        for item in aligned if item.get("profile_evaluation") is not None
+    }
 
 
 def _project_for_owner(
@@ -669,7 +808,7 @@ def _country_group(value: str, location: str = "") -> str:
     if normalized in {"remote", "worldwide", "global"}:
         return "Remote"
     if normalized in {"", "unknown", "unspecified"}:
-        if re.search(r"(?i)(guadalajara|jalisco|,\s*mexico\b)", _normalize_search(location)):
+        if _GUADALAJARA_METRO.search(location) or re.search(r",\s*mexico\b", _normalize_search(location)):
             return "Mexico"
         return "Unknown"
     return "Other"
@@ -724,7 +863,7 @@ def summary_for_owner(db: Session, owner: str, existing_jobs: list[dict] | None 
     mexico_or_unknown_fallback = or_(
         func.lower(func.trim(PublicOpportunity.country)).in_(("mexico", "mÃ©xico", "mx")),
         and_(func.lower(func.trim(PublicOpportunity.country)).in_(("", "unknown", "unspecified")),
-             or_(PublicOpportunity.location.ilike("%jalisco%"), PublicOpportunity.location.ilike("%, mexico%"), metro)),
+             or_(PublicOpportunity.location.ilike("%, mexico%"), metro)),
     )
     folded_zmg_country = _sql_fold(func.trim(PublicOpportunity.country))
     mexico_or_unknown_fallback = or_(mexico_or_unknown_fallback, folded_zmg_country.in_(("mexico", "mx")))
@@ -732,6 +871,11 @@ def summary_for_owner(db: Session, owner: str, existing_jobs: list[dict] | None 
         PublicOpportunity.id.not_in(duplicate_ids) if duplicate_ids else True,
         mexico_or_unknown_fallback, metro,
     )) or 0
+    zmg += sum(
+        1 for item in private
+        if _country_group(str(item.get("country") or ""), str(item.get("location") or "")) == "Mexico"
+        and _GUADALAJARA_METRO.search(f"{item.get('city', '')} {item.get('location', '')}")
+    )
     evidence_cutoff = datetime.now(timezone.utc) - MAX_OPEN_EVIDENCE_AGE
     verified_open = db.scalar(select(func.count(PublicOpportunity.id)).where(
         PublicOpportunity.id.not_in(duplicate_ids) if duplicate_ids else True,
@@ -881,6 +1025,8 @@ def page_for_owner(
             if key == "country":
                 group = _country_group(str(item.get("country") or ""), str(item.get("location") or ""))
                 matches = group not in {"Mexico", "United States", "Canada", "Europe"} if expected == "Other" else group == expected
+            elif key == "metro_area":
+                matches = expected != "Guadalajara ZMG" or bool(_GUADALAJARA_METRO.search(f"{item.get('city', '')} {item.get('location', '')}"))
             elif key == "favorite":
                 matches = bool(item.get("favorite"))
             elif key == "profile_eligibility":
@@ -903,7 +1049,9 @@ def page_for_owner(
             if not matches:
                 break
         if matches:
-            private_filtered.append(item)
+            private_row = {**item}
+            private_row["priority_reasons"] = _priority_reasons(private_row)
+            private_filtered.append(private_row)
 
     private_urls = {
         dashboard.canonical_url(str(item.get("official_url") or ""))
@@ -956,6 +1104,8 @@ def page_for_owner(
                 "On-site": ("%on-site%", "%onsite%", "%in person%", "%in-person%"),
             }.get(expected, ())
             statement = statement.where(or_(*(normalized_location.like(pattern) for pattern in remote_patterns)))
+        elif key == "metro_area":
+            continue  # already applied by the portable SQL predicate above
         elif key == "date":
             days = {"Last 24 hours": 1, "Last 3 days": 3, "Last 7 days": 7, "Last 14 days": 14, "Last 30 days": 30}.get(expected)
             if days:
@@ -1001,8 +1151,30 @@ def page_for_owner(
     if sort == "Deadline":
         statement = statement.order_by(PublicOpportunity.deadline.is_(None), PublicOpportunity.deadline.asc(), PublicOpportunity.title.asc())
     elif sort == "Priority":
-        priority_rank = case((priority_value == "Very High", 4), (priority_value == "High", 3), (priority_value == "Medium", 2), (priority_value == "Low", 1), else_=0)
-        statement = statement.order_by(priority_rank.desc(), PublicOpportunity.title.asc())
+        eligibility_rank = case(
+            (PublicOpportunityEvaluation.eligibility_status == "ELIGIBLE", 5),
+            (PublicOpportunityEvaluation.eligibility_status == "LIKELY_ELIGIBLE", 3),
+            (PublicOpportunityEvaluation.eligibility_status == "UNKNOWN", 1), else_=0,
+        )
+        score_rank = case((PublicOpportunityEvaluation.score >= 85, 3), (PublicOpportunityEvaluation.score >= 70, 2), (PublicOpportunityEvaluation.score.is_not(None), 1), else_=0)
+        deadline_rank = case(
+            (and_(PublicOpportunity.deadline.is_not(None), PublicOpportunity.deadline >= datetime.now(timezone.utc).date(), PublicOpportunity.deadline <= (datetime.now(timezone.utc) + timedelta(days=7)).date()), 4),
+            (and_(PublicOpportunity.deadline.is_not(None), PublicOpportunity.deadline >= datetime.now(timezone.utc).date(), PublicOpportunity.deadline <= (datetime.now(timezone.utc) + timedelta(days=14)).date()), 2), else_=0,
+        )
+        target_rank = case((PublicOpportunity.company.in_(_priority_target_company_names()), 2), else_=0)
+        freshness_rank = case(
+            (and_(PublicOpportunity.status.in_(("open", "active")), PublicOpportunity.evidence_source != "", PublicOpportunity.evidence_checked_at >= datetime.now(timezone.utc) - MAX_OPEN_EVIDENCE_AGE), 2),
+            (func.coalesce(PublicOpportunity.posted_date, func.date(PublicOpportunity.imported_at)) >= (datetime.now(timezone.utc) - timedelta(days=14)).date(), 1), else_=0,
+        )
+        personal_priority_rank = case(
+            (priority_value == "Very High", 8), (priority_value == "High", 5),
+            (priority_value == "Medium", 2), (priority_value == "Low", 0), else_=0,
+        )
+        applied_rank = case((func.lower(func.coalesce(PublicOpportunityTracking.details["status"].as_string(), "")) == "applied", -5), else_=0)
+        statement = statement.order_by(
+            (eligibility_rank + score_rank + deadline_rank + target_rank + freshness_rank + personal_priority_rank + applied_rank).desc(),
+            PublicOpportunityEvaluation.score.desc().nulls_last(), PublicOpportunity.title.asc(),
+        )
     elif sort == "Recently Added":
         statement = statement.order_by(PublicOpportunity.imported_at.desc(), PublicOpportunity.title.asc())
     elif sort == "Recently Updated":
@@ -1036,8 +1208,7 @@ def page_for_owner(
     if sort == "Deadline":
         combined.sort(key=lambda item: (timestamp(item, "deadline_at") or timestamp(item, "deadline") or float("inf"), item.get("program", "")))
     elif sort == "Priority":
-        priorities = ["Very High", "High", "Medium", "Low"]
-        combined.sort(key=lambda item: (-(priorities.index(item.get("priority")) if item.get("priority") in priorities else -1), item.get("program", "")))
+        combined.sort(key=lambda item: (-_priority_rank(item), item.get("program", "").casefold()))
     elif sort == "Recently Added":
         combined.sort(key=lambda item: (-timestamp(item, "created_at"), item.get("program", "")))
     elif sort == "Recently Updated":

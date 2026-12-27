@@ -599,6 +599,8 @@ def test_materialized_public_duplicate_uses_same_current_score_in_dashboard_and_
         ))
         db.commit()
         private = dashboard.list_opportunities(db, owner)
+        current_job_evaluation = shared_opportunities.current_profile_evaluations_for_jobs(db, owner, [job])[job.id]
+        stored_legacy_score = job.analysis.effective_score
         page = shared_opportunities.page_for_owner(db, owner, existing_jobs=private, page_size=10)
         summary = shared_opportunities.summary_for_owner(db, owner, existing_jobs=private)
         db.commit()
@@ -607,6 +609,9 @@ def test_materialized_public_duplicate_uses_same_current_score_in_dashboard_and_
     assert len(page["items"]) == 1
     assert page["items"][0]["fit_score"] == 73
     assert page["items"][0]["profile_evaluation"]["recommendation"] == "Review"
+    assert current_job_evaluation["evaluation"]["score"] == 73
+    assert current_job_evaluation["publication_status"] == "Unknown"
+    assert stored_legacy_score == 99  # response overlay does not rewrite the personal legacy snapshot
     assert [(item["id"], item["fit_score"]) for item in summary["best_matches"]] == [
         (page["items"][0]["id"], 73),
     ]
@@ -685,12 +690,21 @@ def test_accented_mexico_and_jalisco_locations_share_geographic_normalization(en
                 official_url="https://example.org/accent/unknown", status="unknown", evidence_source="",
                 evidence_url="", payload_hash="f" * 64,
             ),
+            PublicOpportunity(
+                source_key="accent-location", external_key="jalisco-other", company="Example", title="Puerto Vallarta role",
+                description="Role", location="Puerto Vallarta, Jalisco", country="Unknown", category="job",
+                official_url="https://example.org/accent/puerto-vallarta", status="unknown", evidence_source="",
+                evidence_url="", payload_hash="a" * 64,
+            ),
         ])
         db.commit()
         mexico = shared_opportunities.page_for_owner(db, "accent-location-owner", filters={"country": "Mexico"}, page_size=10)
         summary = shared_opportunities.summary_for_owner(db, "accent-location-owner")
 
+        zmg = shared_opportunities.page_for_owner(db, "accent-location-owner", filters={"metro_area": "Guadalajara ZMG"}, page_size=10)
+
     assert mexico["total"] == 2
+    assert zmg["total"] == 2
     assert summary["by_country"]["Mexico"] == 2
     assert summary["guadalajara_zmg"] == 2
 
@@ -707,8 +721,14 @@ def test_priority_projection_applies_score_recommendation_remote_and_company_fil
         official_url="https://example.org/priority-filter", status="unknown", evidence_source="",
         evidence_url="", payload_hash="1" * 64,
     )
+    high_raw_score = PublicOpportunity(
+        source_key="priority-filter", external_key="2", company="Generic Company", title="Raw-score leader",
+        description="Unrelated role", location="United States", country="United States", category="job",
+        official_url="https://example.org/priority-filter-2", status="unknown", evidence_source="",
+        evidence_url="", payload_hash="2" * 64,
+    )
     with Session(engine) as db:
-        db.add_all([profile, row])
+        db.add_all([profile, row, high_raw_score])
         db.flush()
         db.add(PublicOpportunityEvaluation(
             owner_user_id=owner, public_opportunity_id=row.id,
@@ -719,15 +739,74 @@ def test_priority_projection_applies_score_recommendation_remote_and_company_fil
                 "reasons": [], "matched_skills": ["Python"], "missing_required_skills": [],
             }, evaluated_at=datetime.now(timezone.utc), valid_until=datetime.now(timezone.utc) + timedelta(days=1),
         ))
+        db.add(PublicOpportunityEvaluation(
+            owner_user_id=owner, public_opportunity_id=high_raw_score.id,
+            profile_version=profile_version(profile, None), opportunity_version=high_raw_score.payload_hash,
+            algorithm_version=ALGORITHM_VERSION, score=100, eligibility_status="NOT_ELIGIBLE",
+            recommendation="Not Eligible", result={
+                "score": 100, "eligibility_status": "NOT_ELIGIBLE", "recommendation": "Not Eligible",
+                "reasons": [], "matched_skills": [], "missing_required_skills": [],
+            }, evaluated_at=datetime.now(timezone.utc), valid_until=datetime.now(timezone.utc) + timedelta(days=1),
+        ))
         db.commit()
         result = shared_opportunities.page_for_owner(db, owner, filters={
             "min_score": "80", "recommendation": "Apply Today", "remote_type": "Remote",
             "profile_eligibility": "ELIGIBLE", "target_group": "Semiconductors",
         }, page_size=10)
+        priority = shared_opportunities.page_for_owner(db, owner, filters={
+            "min_score": "80", "recommendation": "Apply Today", "remote_type": "Remote",
+            "profile_eligibility": "ELIGIBLE", "target_group": "Semiconductors",
+        }, sort="Priority", page_size=5)
+        summary = shared_opportunities.summary_for_owner(db, owner)
 
     assert result["total"] == 1
     assert result["items"][0]["fit_score"] == 82
     assert result["items"][0]["profile_evaluation"]["recommendation"] == "Apply Today"
+    assert priority["items"][0]["id"] == result["items"][0]["id"]
+    assert priority["items"][0]["fit_score"] == result["items"][0]["fit_score"]
+    assert priority["items"][0]["profile_evaluation"]["eligibility_status"] == result["items"][0]["profile_evaluation"]["eligibility_status"]
+    summarized = next(item for item in summary["best_matches"] if item["id"] == result["items"][0]["id"])
+    assert summarized["fit_score"] == result["items"][0]["fit_score"]
+    assert summarized["eligibility_status"] == result["items"][0]["profile_evaluation"]["eligibility_status"]
+    assert summarized["status"] == result["items"][0]["status"]
+    assert "Eligibility confirmed" in result["items"][0]["priority_reasons"]
+    assert "Target company" in result["items"][0]["priority_reasons"]
+
+
+def test_priority_queue_uses_eligibility_and_reasons_not_score_alone(engine):
+    owner = "priority-rank-owner"
+    profile = UserProfile(
+        owner_user_id=owner, full_name="Synthetic", degree="Engineering", university="Example",
+        graduation_year=2028, gpa=3.5, nationality="Mexico", skills=["Python"],
+    )
+    with Session(engine) as db:
+        db.add(profile)
+        db.flush()
+        opportunities = [
+            PublicOpportunity(source_key="priority-rank", external_key="eligible", company="Intel", title="Eligible target",
+                description="Role", location="Mexico", country="Mexico", category="job", official_url="https://example.org/eligible",
+                status="unknown", evidence_source="", evidence_url="", payload_hash="a" * 64),
+            PublicOpportunity(source_key="priority-rank", external_key="blocked", company="Generic", title="Higher score blocked",
+                description="Role", location="United States", country="United States", category="job", official_url="https://example.org/blocked",
+                status="unknown", evidence_source="", evidence_url="", payload_hash="b" * 64),
+        ]
+        db.add_all(opportunities)
+        db.flush()
+        for row, score, eligibility in ((opportunities[0], 82, "ELIGIBLE"), (opportunities[1], 100, "NOT_ELIGIBLE")):
+            db.add(PublicOpportunityEvaluation(
+                owner_user_id=owner, public_opportunity_id=row.id, profile_version=profile_version(profile, None),
+                opportunity_version=row.payload_hash, algorithm_version=ALGORITHM_VERSION, score=score,
+                eligibility_status=eligibility, recommendation="Review", result={
+                    "score": score, "eligibility_status": eligibility, "recommendation": "Review",
+                    "reasons": [], "matched_skills": [], "missing_required_skills": [],
+                }, evaluated_at=datetime.now(timezone.utc), valid_until=datetime.now(timezone.utc) + timedelta(days=1),
+            ))
+        db.commit()
+        result = shared_opportunities.page_for_owner(db, owner, sort="Priority", page_size=5, enqueue=False)
+
+    assert result["items"][0]["program"] == "Eligible target"
+    assert "Eligibility confirmed" in result["items"][0]["priority_reasons"]
+    assert result["items"][1]["program"] == "Higher score blocked"
 
 
 def test_profile_content_changes_invalidate_durable_evaluations(engine, monkeypatch):
