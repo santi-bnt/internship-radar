@@ -20,7 +20,9 @@ from app.models import (
     UserProfile,
 )
 
-ALGORITHM_VERSION = "public-score-v2"
+# v3 makes evaluation freshness/evidence age part of the durable input contract.
+# Existing v2 rows must be re-enqueued instead of being presented as current.
+ALGORITHM_VERSION = "public-score-v3"
 MAX_ATTEMPTS = 5
 LEASE_DURATION = timedelta(minutes=10)
 logger = logging.getLogger("internship_radar.evaluation_jobs")

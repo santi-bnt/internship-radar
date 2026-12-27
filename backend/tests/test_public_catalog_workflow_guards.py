@@ -159,6 +159,20 @@ def test_memory_soak_workflow_is_manual_gated_and_uses_disposable_postgres_only(
     assert "host.docker.internal:5432/postgres" in (ROOT / "backend/scripts/render_memory_soak.py").read_text(encoding="utf-8")
     assert "neon.tech" not in workflow
     assert "secrets." not in workflow
+
+
+def test_opportunity_surface_pr_checks_use_only_isolated_postgres_and_no_schedules():
+    workflow = (ROOT / ".github/workflows/public-catalog-migration-tests.yml").read_text(encoding="utf-8-sig")
+    assert "  pull_request:" in workflow
+    assert "  schedule:" not in workflow
+    assert "  workflow_dispatch:" not in workflow
+    assert "image: postgres:18" in workflow
+    assert "TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/internship_radar_test" in workflow
+    assert "TEST_PSQL_URL: postgresql://postgres:postgres@localhost:5432/internship_radar_test" in workflow
+    assert "secrets.DATABASE_URL" not in workflow
+    assert "tests/test_public_opportunity_catalog.py" in workflow
+    assert "npm test" in workflow and "npm run lint" in workflow
+    assert "npm run build" in workflow and "npm run typecheck" in workflow
 def test_public_catalog_migration_keeps_the_neon_40_lineage():
     migration = (
         ROOT

@@ -43,6 +43,7 @@ OVERLAY_FIELDS = frozenset({
 })
 
 logger = logging.getLogger("internship_radar.scoring")
+MAX_OPEN_EVIDENCE_AGE = timedelta(days=30)
 
 
 @dataclass(slots=True)
@@ -100,21 +101,14 @@ def _public_filter_statement(filters: dict[str, str] | None):
     statement = _catalog_projection_query()
     selected = filters or {}
     country = selected.get("country", "")
-    normalized_country = func.lower(func.trim(PublicOpportunity.country))
+    normalized_country = _sql_fold(func.trim(PublicOpportunity.country))
+    normalized_location = _sql_fold(PublicOpportunity.location)
     guadalajara_fallback = and_(
         normalized_country.in_(("", "unknown", "unspecified")),
         or_(
-            func.lower(PublicOpportunity.location).like("%guadalajara%"),
-            func.lower(PublicOpportunity.location).like("%jalisco%"),
-            func.lower(PublicOpportunity.location).like("%, mexico%"),
-        ),
-    )
-    unknown_without_fallback = and_(
-        normalized_country.in_(("", "unknown", "unspecified")),
-        ~or_(
-            func.lower(PublicOpportunity.location).like("%guadalajara%"),
-            func.lower(PublicOpportunity.location).like("%jalisco%"),
-            func.lower(PublicOpportunity.location).like("%, mexico%"),
+            normalized_location.like("%guadalajara%"),
+            normalized_location.like("%jalisco%"),
+            normalized_location.like("%, mexico%"),
         ),
     )
     if country == "Mexico":
@@ -139,6 +133,20 @@ def _public_filter_statement(filters: dict[str, str] | None):
     elif category == "Fellowship":
         statement = statement.where(func.lower(PublicOpportunity.category) == "ai_fellowship")
     return statement
+
+
+def _sql_fold(value):
+    """Fold common Latin accents in SQL without database-specific extensions."""
+    folded = func.lower(value)
+    accents = {
+        "a": ("c3a1", "c381"), "e": ("c3a9", "c389"),
+        "i": ("c3ad", "c38d"), "o": ("c3b3", "c393"),
+        "u": ("c3ba", "c39a", "c3bc", "c39c"), "n": ("c3b1", "c391"),
+    }
+    for target, encoded_values in accents.items():
+        for encoded in encoded_values:
+            folded = func.replace(folded, bytes.fromhex(encoded).decode("utf-8"), target)
+    return folded
 
 
 def _public_search_statement(db: Session, owner: str, query: str):
@@ -197,6 +205,65 @@ def _public_search_statement(db: Session, owner: str, query: str):
 
 def _timestamp(value) -> str:
     return value.isoformat() if value is not None else ""
+
+
+def _evidence_is_current(checked_at, now: datetime | None = None) -> bool:
+    if checked_at is None:
+        return False
+    moment = now or datetime.now(timezone.utc)
+    if checked_at.tzinfo is None:
+        checked_at = checked_at.replace(tzinfo=timezone.utc)
+    return checked_at >= moment - MAX_OPEN_EVIDENCE_AGE
+
+
+def _remote_type(location: str) -> str:
+    normalized = _normalize_search(location)
+    if "hybrid" in normalized:
+        return "Hybrid"
+    if "remote" in normalized or "worldwide" in normalized:
+        return "Remote"
+    if any(term in normalized for term in ("on-site", "onsite", "in person", "in-person")):
+        return "On-site"
+    return "Unknown"
+
+
+def _target_company_matches(company: str, target_group: str) -> bool:
+    from app.services.target_companies import ALIASES, HIGH_PRIORITY, TARGET_COMPANY_SEED
+
+    normalized_company = _normalize_search(company)
+    if not normalized_company:
+        return False
+    if target_group == "Oracle":
+        names = {"Oracle", *ALIASES.get("Oracle", [])}
+        normalized_names = {_normalize_search(name) for name in names}
+        return any(normalized_company == name or normalized_company.startswith(f"{name} ") for name in normalized_names)
+    selected_names = set().union(*TARGET_COMPANY_SEED.values()) if target_group in {"Target companies", "Other companies"} else set(TARGET_COMPANY_SEED.get(target_group, []))
+    normalized_selected = {_normalize_search(name) for name in selected_names}
+    for canonical, aliases in ALIASES.items():
+        if _normalize_search(canonical) in normalized_selected:
+            normalized_selected.update(_normalize_search(name) for name in aliases)
+    if target_group == "Target companies":
+        normalized_selected.update(_normalize_search(name) for name in HIGH_PRIORITY)
+        return any(normalized_company == name or normalized_company.startswith(f"{name} ") for name in normalized_selected)
+    if target_group == "Other companies":
+        normalized_targets = normalized_selected | {_normalize_search(name) for name in HIGH_PRIORITY}
+        return not any(normalized_company == name or normalized_company.startswith(f"{name} ") for name in normalized_targets)
+    return any(normalized_company == name or normalized_company.startswith(f"{name} ") for name in normalized_selected)
+
+
+def _date_matches(value, date_filter: str, now: datetime | None = None) -> bool:
+    days = {"Last 24 hours": 1, "Last 3 days": 3, "Last 7 days": 7, "Last 14 days": 14, "Last 30 days": 30}.get(date_filter)
+    if days is None or value is None:
+        return days is None
+    moment = now or datetime.now(timezone.utc)
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return False
+    if hasattr(value, "tzinfo") and value.tzinfo is None:
+        value = datetime.combine(value, datetime.min.time(), tzinfo=timezone.utc) if not isinstance(value, datetime) else value.replace(tzinfo=timezone.utc)
+    return value >= moment - timedelta(days=days)
 
 
 def validate_tracking_schema(engine) -> dict[str, int | bool]:
@@ -305,11 +372,14 @@ def _tracking(db: Session, owner: str, public_id: int, *, create: bool = False) 
 def _public_input(row: PublicOpportunity, details: dict | None = None) -> OpportunityInput:
     details = details or {}
     country = row.country or "Unknown"
-    if country == "Unknown" and re.search(r"(?i)(guadalajara|jalisco|,\s*mexico\b)", row.location or ""):
+    if country == "Unknown" and re.search(r"(?i)(guadalajara|jalisco|,\s*mexico\b)", _normalize_search(row.location or "")):
         country = "Mexico"
     category = (row.category or "job").casefold()
     program_type = "Research Internship" if category == "research" else "Fellowship" if category == "ai_fellowship" else "Industry Internship"
-    status = {"open": "Open", "closed": "Closed", "active": "Open", "expired": "Closed"}.get((row.status or "unknown").casefold(), "Unknown")
+    normalized_status = (row.status or "unknown").casefold()
+    status = {"open": "Open", "closed": "Closed", "active": "Open", "expired": "Closed"}.get(normalized_status, "Unknown")
+    if status == "Open" and not _evidence_is_current(row.evidence_checked_at):
+        status = "Unknown"
     return OpportunityInput.model_construct(
         program=row.title,
         organization=row.company,
@@ -352,14 +422,14 @@ def _profile_evaluation(row: PublicOpportunity, profile: UserProfile | None, res
         opportunity_type="research" if row.category == "research" else "job",
         employment_type="Internship" if row.category in {"job", "research"} else row.category,
         remote_type="Remote" if re.search(r"(?i)\bremote\b", row.location or "") else "On-site",
-        official_status=(row.status or "unknown").casefold(),
-        verification_status="verified" if row.evidence_checked_at and row.status in {"open", "closed", "active", "expired"} else "unverified",
+        official_status=(row.status or "unknown").casefold() if _evidence_is_current(row.evidence_checked_at) else "unknown",
+        verification_status="verified" if _evidence_is_current(row.evidence_checked_at) and row.status in {"open", "closed", "active", "expired"} else "unverified",
         verification_method="public_catalog",
         verified_from_source=row.evidence_source or "",
         source_url=row.evidence_url or row.official_url,
         last_verified_at=row.evidence_checked_at,
-        is_active=row.status in {"open", "active"},
-        status="active" if row.status in {"open", "active"} else "saved",
+        is_active=row.status in {"open", "active"} and _evidence_is_current(row.evidence_checked_at),
+        status="active" if row.status in {"open", "active"} and _evidence_is_current(row.evidence_checked_at) else "saved",
         first_seen_at=row.imported_at,
         last_checked_at=row.evidence_checked_at,
         official_posted_at=posted_at,
@@ -418,6 +488,94 @@ def _as_dashboard_row(
     return value
 
 
+def _align_private_scores_with_catalog(
+    db: Session,
+    owner: str,
+    private: list[dict],
+    expected_profile_version: str,
+) -> list[dict]:
+    """Use the current durable catalog evaluation for a materialized duplicate.
+
+    Private Job snapshots may retain a score calculated by the legacy JobAnalysis
+    path. When their canonical URL is also in the shared catalog, that score is
+    not authoritative: both views must show the owner/profile/version-scoped
+    evaluation from migration 43. Missing or stale evaluations are visibly
+    pending instead of falling back to an old score.
+    """
+    private_by_url: dict[str, list[dict]] = {}
+    for item in private:
+        url = str(item.get("official_url") or "").strip()
+        if url:
+            private_by_url.setdefault(dashboard.canonical_url(url), []).append(item)
+    if not private_by_url:
+        return private
+
+    public_rows = db.execute(select(
+        PublicOpportunity.id, PublicOpportunity.official_url, PublicOpportunity.payload_hash,
+        PublicOpportunity.status, PublicOpportunity.evidence_checked_at, PublicOpportunity.evidence_source,
+    )).all()
+    matched: dict[int, tuple[str, str, str, object, str]] = {}
+    public_id_by_url: dict[str, int] = {}
+    for public_id, official_url, payload_hash, status, evidence_checked_at, evidence_source in public_rows:
+        canonical = dashboard.canonical_url(official_url)
+        if canonical in private_by_url:
+            matched[public_id] = (payload_hash, canonical, status, evidence_checked_at, evidence_source)
+            public_id_by_url[canonical] = public_id
+    if not matched:
+        return private
+
+    now = datetime.now(timezone.utc)
+    evaluations = {
+        item.public_opportunity_id: item
+        for item in db.scalars(select(PublicOpportunityEvaluation).where(
+            PublicOpportunityEvaluation.owner_user_id == owner,
+            PublicOpportunityEvaluation.public_opportunity_id.in_(matched),
+            PublicOpportunityEvaluation.profile_version == expected_profile_version,
+            PublicOpportunityEvaluation.algorithm_version == ALGORITHM_VERSION,
+            or_(PublicOpportunityEvaluation.valid_until.is_(None), PublicOpportunityEvaluation.valid_until > now),
+        ))
+    }
+    aligned = []
+    for item in private:
+        canonical = dashboard.canonical_url(str(item.get("official_url") or ""))
+        public_id = public_id_by_url.get(canonical)
+        if public_id is None:
+            aligned.append(item)
+            continue
+        evaluation = evaluations.get(public_id)
+        payload_hash, _, public_status, checked_at, evidence_source = matched[public_id]
+        if evaluation is None or evaluation.opportunity_version != payload_hash:
+            evaluation_view = {
+                "score": None,
+                "eligibility_status": "UNKNOWN",
+                "recommendation": "Evaluation queued",
+                "reasons": ["The current profile and posting versions are awaiting durable evaluation."],
+                "matched_skills": [],
+                "missing_required_skills": [],
+                "calculation_status": "queued",
+            }
+        else:
+            evaluation_view = dict(evaluation.result or {})
+            evaluation_view.update(
+                score=evaluation.score,
+                eligibility_status=evaluation.eligibility_status,
+                recommendation=evaluation.recommendation,
+                calculation_status="ready",
+            )
+        score = evaluation_view["score"]
+        value = {
+            **item,
+            "fit_score": score,
+            "fit_reasons": evaluation_view["reasons"],
+            "compatibility_level": "Unknown" if score is None else "Strong" if score >= 75 else "Partial" if score >= 50 else "Low",
+            "profile_evaluation": evaluation_view,
+        }
+        if value.get("status") == "Open" and public_status in {"open", "active"} and not (evidence_source and _evidence_is_current(checked_at)):
+            value["status"] = "Unknown"
+        aligned.append(value)
+    return aligned
+
+
 def _project_for_owner(
     db: Session,
     owner: str,
@@ -430,6 +588,7 @@ def _project_for_owner(
     profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == owner))
     resume = db.scalar(select(ResumeProfile).where(ResumeProfile.user_id == owner))
     expected_profile_version = profile_version(profile, resume)
+    existing_jobs = _align_private_scores_with_catalog(db, owner, existing_jobs, expected_profile_version)
     now = datetime.now(timezone.utc)
     evaluations = {
         item.public_opportunity_id: item
@@ -498,7 +657,7 @@ def list_for_owner(db: Session, owner: str, existing_jobs: list[dict]) -> list[d
 
 
 def _country_group(value: str, location: str = "") -> str:
-    normalized = re.sub(r"\s+", " ", value or "").strip().casefold()
+    normalized = re.sub(r"\s+", " ", _normalize_search(value)).strip()
     if normalized in {"mexico", "méxico", "mx"}:
         return "Mexico"
     if normalized in {"united states", "united states of america", "usa", "us", "u.s.", "u.s.a."}:
@@ -510,7 +669,7 @@ def _country_group(value: str, location: str = "") -> str:
     if normalized in {"remote", "worldwide", "global"}:
         return "Remote"
     if normalized in {"", "unknown", "unspecified"}:
-        if re.search(r"(?i)(guadalajara|jalisco|,\s*mexico\b)", location or ""):
+        if re.search(r"(?i)(guadalajara|jalisco|,\s*mexico\b)", _normalize_search(location)):
             return "Mexico"
         return "Unknown"
     return "Other"
@@ -532,6 +691,7 @@ def summary_for_owner(db: Session, owner: str, existing_jobs: list[dict] | None 
     profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == owner))
     resume = db.scalar(select(ResumeProfile).where(ResumeProfile.user_id == owner))
     expected_profile = profile_version(profile, resume)
+    private = _align_private_scores_with_catalog(db, owner, private, expected_profile)
     queued = enqueue_owner_evaluations(db, owner)
     private_urls = {
         dashboard.canonical_url(str(item.get("official_url") or ""))
@@ -566,19 +726,23 @@ def summary_for_owner(db: Session, owner: str, existing_jobs: list[dict] | None 
         and_(func.lower(func.trim(PublicOpportunity.country)).in_(("", "unknown", "unspecified")),
              or_(PublicOpportunity.location.ilike("%jalisco%"), PublicOpportunity.location.ilike("%, mexico%"), metro)),
     )
+    folded_zmg_country = _sql_fold(func.trim(PublicOpportunity.country))
+    mexico_or_unknown_fallback = or_(mexico_or_unknown_fallback, folded_zmg_country.in_(("mexico", "mx")))
     zmg = db.scalar(select(func.count(PublicOpportunity.id)).where(
         PublicOpportunity.id.not_in(duplicate_ids) if duplicate_ids else True,
         mexico_or_unknown_fallback, metro,
     )) or 0
+    evidence_cutoff = datetime.now(timezone.utc) - MAX_OPEN_EVIDENCE_AGE
     verified_open = db.scalar(select(func.count(PublicOpportunity.id)).where(
         PublicOpportunity.id.not_in(duplicate_ids) if duplicate_ids else True,
         func.lower(PublicOpportunity.status).in_(("open", "active")),
-        PublicOpportunity.evidence_checked_at.is_not(None), PublicOpportunity.evidence_source != "",
+        PublicOpportunity.evidence_checked_at >= evidence_cutoff, PublicOpportunity.evidence_source != "",
     )) or 0
     known_status = func.lower(PublicOpportunity.status).in_(("open", "active", "closed", "expired"))
     unknown_status = db.scalar(select(func.count(PublicOpportunity.id)).where(
         PublicOpportunity.id.not_in(duplicate_ids) if duplicate_ids else True,
-        or_(~known_status, PublicOpportunity.evidence_checked_at.is_(None), PublicOpportunity.evidence_source == ""),
+        or_(~known_status, PublicOpportunity.evidence_checked_at.is_(None),
+            PublicOpportunity.evidence_checked_at < evidence_cutoff, PublicOpportunity.evidence_source == ""),
     )) or 0
 
     tracking_favorite = PublicOpportunityTracking.details["favorite"].as_boolean().is_(True)
@@ -596,15 +760,6 @@ def summary_for_owner(db: Session, owner: str, existing_jobs: list[dict] | None 
         PublicOpportunityEvaluation.opportunity_version == PublicOpportunity.payload_hash,
         or_(PublicOpportunityEvaluation.valid_until.is_(None), PublicOpportunityEvaluation.valid_until > now),
     )
-    public_best_rows = db.execute(
-        select(PublicOpportunity, PublicOpportunityEvaluation)
-        .join(PublicOpportunityEvaluation, and_(
-            PublicOpportunityEvaluation.public_opportunity_id == PublicOpportunity.id, valid_evaluation
-        ))
-        .where(PublicOpportunity.id.not_in(duplicate_ids) if duplicate_ids else True)
-        .order_by(PublicOpportunityEvaluation.score.desc().nulls_last(), PublicOpportunity.title.asc())
-        .limit(6)
-    ).all()
     public_recent_rows = db.scalars(base.order_by(PublicOpportunity.imported_at.desc(), PublicOpportunity.id.desc()).limit(6)).all()
     current_scores = db.scalar(
         select(func.count(PublicOpportunityEvaluation.id))
@@ -617,12 +772,20 @@ def summary_for_owner(db: Session, owner: str, existing_jobs: list[dict] | None 
         PublicOpportunityEvaluationJob.attempts >= 5,
         PublicOpportunityEvaluationJob.public_opportunity_id.not_in(duplicate_ids) if duplicate_ids else True,
     )) or 0
+    queue_counts = dict(db.execute(select(
+        PublicOpportunityEvaluationJob.status, func.count(PublicOpportunityEvaluationJob.id),
+    ).where(
+        PublicOpportunityEvaluationJob.owner_user_id == owner,
+        PublicOpportunityEvaluationJob.public_opportunity_id.not_in(duplicate_ids) if duplicate_ids else True,
+    ).group_by(PublicOpportunityEvaluationJob.status)).all())
 
     def summary_item(row: PublicOpportunity, evaluation: PublicOpportunityEvaluation | None = None) -> dict:
         country = row.country or "Unknown"
-        if country == "Unknown" and re.search(r"(?i)(guadalajara|jalisco|,\s*mexico\b)", row.location or ""):
+        if country == "Unknown" and re.search(r"(?i)(guadalajara|jalisco|,\s*mexico\b)", _normalize_search(row.location or "")):
             country = "Mexico"
         status = {"open": "Open", "closed": "Closed", "active": "Open", "expired": "Closed"}.get((row.status or "unknown").casefold(), "Unknown")
+        if status == "Open" and not _evidence_is_current(row.evidence_checked_at):
+            status = "Unknown"
         return {
             "id": -row.id, "program": row.title, "organization": row.company, "country": country,
             "city": _city(row.location or "", country),
@@ -632,9 +795,23 @@ def summary_for_owner(db: Session, owner: str, existing_jobs: list[dict] | None 
             "official_url": row.official_url, "created_at": _timestamp(row.imported_at),
         }
 
-    private_best = sorted(private, key=lambda item: (item.get("fit_score") if item.get("fit_score") is not None else -1, str(item.get("program") or "")), reverse=True)[:6]
-    public_best = [summary_item(row, evaluation) for row, evaluation in public_best_rows]
-    best = sorted([*private_best, *public_best], key=lambda item: (item.get("fit_score") if item.get("fit_score") is not None else -1, str(item.get("program") or "")), reverse=True)[:6]
+    def summary_item_from_projection(item: dict) -> dict:
+        evaluation = item.get("profile_evaluation") or {}
+        return {
+            "id": item["id"],
+            "program": item.get("program", ""),
+            "organization": item.get("organization", ""),
+            "country": item.get("country") or "Unknown",
+            "city": item.get("city") or "Unknown",
+            "program_type": item.get("program_type") or "Unknown",
+            "status": item.get("status") or "Unknown",
+            "fit_score": item.get("fit_score"),
+            "eligibility_status": evaluation.get("eligibility_status", "UNKNOWN"),
+            "official_url": item.get("official_url", ""),
+        }
+
+    ranked = page_for_owner(db, owner, existing_jobs=private, page=1, page_size=6, enqueue=False, align_private=False)["items"]
+    best = [summary_item_from_projection(item) for item in ranked]
     recent = sorted([*private, *(summary_item(row) for row in public_recent_rows)], key=lambda item: str(item.get("created_at") or ""), reverse=True)[:6]
     for item in private:
         countries[_country_group(str(item.get("country") or ""), str(item.get("location") or ""))] += 1
@@ -651,6 +828,13 @@ def summary_for_owner(db: Session, owner: str, existing_jobs: list[dict] | None 
         "guadalajara_zmg": zmg, "public_verified_open": verified_open,
         "public_unknown_status_or_evidence": unknown_status, "favorites": favorite_count,
         "recommendations_status": "ready" if current_scores == shared_count else "failed" if failed_jobs else "calculating",
+        "evaluation_queue": {
+            "ready": current_scores,
+            "pending": max(0, shared_count - current_scores),
+            "queued": queue_counts.get("queued", 0),
+            "processing": queue_counts.get("processing", 0),
+            "failed": failed_jobs,
+        },
         "best_matches": best, "recent": recent,
     }
 
@@ -665,6 +849,8 @@ def page_for_owner(
     sort: str = "Best Match",
     page: int = 1,
     page_size: int = 24,
+    enqueue: bool = True,
+    align_private: bool = True,
 ) -> dict:
     """Queue stale scoring durably, then filter/rank/page shared rows in SQL."""
     selected = filters or {}
@@ -672,7 +858,10 @@ def page_for_owner(
     profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == owner))
     resume = db.scalar(select(ResumeProfile).where(ResumeProfile.user_id == owner))
     expected_profile = profile_version(profile, resume)
-    enqueue_owner_evaluations(db, owner)
+    if align_private:
+        private = _align_private_scores_with_catalog(db, owner, private, expected_profile)
+    if enqueue:
+        enqueue_owner_evaluations(db, owner)
 
     normalize = _normalize_search
     terms = [term for term in normalize(query).strip().split() if term]
@@ -696,6 +885,18 @@ def page_for_owner(
                 matches = bool(item.get("favorite"))
             elif key == "profile_eligibility":
                 matches = (item.get("profile_evaluation") or {}).get("eligibility_status") == expected
+            elif key == "recommendation":
+                matches = (item.get("profile_evaluation") or {}).get("recommendation") == expected
+            elif key == "min_score":
+                score = item.get("fit_score")
+                matches = score is not None and score >= float(expected)
+            elif key == "remote_type":
+                actual = item.get("remote_type") or _remote_type(str(item.get("location") or item.get("city") or ""))
+                matches = actual == expected
+            elif key == "date":
+                matches = _date_matches(item.get("official_posted_at") or item.get("created_at"), expected)
+            elif key == "target_group":
+                matches = _target_company_matches(str(item.get("organization") or ""), expected)
             else:
                 actual = item.get(key)
                 matches = expected in actual if isinstance(actual, list) else actual == expected
@@ -738,21 +939,60 @@ def page_for_owner(
     for key, expected in selected.items():
         if not expected or key in {"country", "program_type"}:
             continue
-        detail = PublicOpportunityTracking.details[key]
         if key == "favorite":
+            detail = PublicOpportunityTracking.details["favorite"]
             statement = statement.where(detail.as_boolean().is_(True))
         elif key == "profile_eligibility":
             statement = statement.where(PublicOpportunityEvaluation.eligibility_status == expected)
+        elif key == "recommendation":
+            statement = statement.where(PublicOpportunityEvaluation.recommendation == expected)
+        elif key == "min_score":
+            statement = statement.where(PublicOpportunityEvaluation.score >= float(expected))
+        elif key == "remote_type":
+            normalized_location = _sql_fold(PublicOpportunity.location)
+            remote_patterns = {
+                "Remote": ("%remote%", "%worldwide%"),
+                "Hybrid": ("%hybrid%",),
+                "On-site": ("%on-site%", "%onsite%", "%in person%", "%in-person%"),
+            }.get(expected, ())
+            statement = statement.where(or_(*(normalized_location.like(pattern) for pattern in remote_patterns)))
+        elif key == "date":
+            days = {"Last 24 hours": 1, "Last 3 days": 3, "Last 7 days": 7, "Last 14 days": 14, "Last 30 days": 30}.get(expected)
+            if days:
+                cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).date()
+                statement = statement.where(func.coalesce(PublicOpportunity.posted_date, func.date(PublicOpportunity.imported_at)) >= cutoff)
+        elif key == "target_group":
+            from app.services.target_companies import ALIASES, HIGH_PRIORITY, TARGET_COMPANY_SEED
+            target_names = set(HIGH_PRIORITY)
+            if expected in TARGET_COMPANY_SEED:
+                target_names = set(TARGET_COMPANY_SEED[expected])
+            elif expected == "Oracle":
+                target_names = {"Oracle", *ALIASES.get("Oracle", [])}
+            elif expected == "Other companies":
+                target_names = set().union(*TARGET_COMPANY_SEED.values(), HIGH_PRIORITY)
+                if target_names:
+                    for canonical, aliases in ALIASES.items():
+                        if canonical in target_names:
+                            target_names.update(aliases)
+                    statement = statement.where(PublicOpportunity.company.not_in(target_names))
+                continue
+            for canonical, aliases in ALIASES.items():
+                if canonical in target_names:
+                    target_names.update(aliases)
+            statement = statement.where(PublicOpportunity.company.in_(target_names))
         elif key in {"research_areas", "funding"}:
+            detail = PublicOpportunityTracking.details[key]
             statement = statement.where(func.cast(detail, String).ilike(f'%"{expected}"%'))
         elif key == "status":
+            detail = PublicOpportunityTracking.details["status"]
             public_status = case(
-                (func.lower(PublicOpportunity.status).in_(("open", "active")), "Open"),
+                (and_(func.lower(PublicOpportunity.status).in_(("open", "active")), PublicOpportunity.evidence_checked_at >= datetime.now(timezone.utc) - MAX_OPEN_EVIDENCE_AGE, PublicOpportunity.evidence_source != ""), "Open"),
                 (func.lower(PublicOpportunity.status).in_(("closed", "expired")), "Closed"),
                 else_="Unknown",
             )
             statement = statement.where(func.coalesce(detail.as_string(), public_status) == expected)
         else:
+            detail = PublicOpportunityTracking.details[key]
             statement = statement.where(detail.as_string() == expected)
 
     count_statement = select(func.count()).select_from(statement.with_only_columns(PublicOpportunity.id).order_by(None).subquery())
@@ -771,6 +1011,8 @@ def page_for_owner(
         statement = statement.order_by(PublicOpportunity.country.asc(), PublicOpportunity.title.asc())
     elif sort == "University":
         statement = statement.order_by(PublicOpportunity.company.asc(), PublicOpportunity.title.asc())
+    elif sort == "Lowest Match":
+        statement = statement.order_by(PublicOpportunityEvaluation.score.asc().nulls_last(), PublicOpportunity.title.asc())
     else:
         statement = statement.order_by(PublicOpportunityEvaluation.score.desc().nulls_last(), PublicOpportunity.title.asc())
 
@@ -804,6 +1046,8 @@ def page_for_owner(
         combined.sort(key=lambda item: (str(item.get("country") or "").casefold(), item.get("program", "")))
     elif sort == "University":
         combined.sort(key=lambda item: (str(item.get("organization") or "").casefold(), item.get("program", "")))
+    elif sort == "Lowest Match":
+        combined.sort(key=lambda item: (item.get("fit_score") if item.get("fit_score") is not None else float("inf"), item.get("program", "")))
     else:
         combined.sort(key=lambda item: (-(item.get("fit_score") if item.get("fit_score") is not None else -1), item.get("program", "")))
     total = len(private_filtered) + public_total

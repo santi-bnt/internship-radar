@@ -23,7 +23,7 @@ export function CurrentResultsFilters({
     <section className="current-result-filters" aria-label="Filter current results">
       <div className="current-filter-title">
         <Filter size={16} />
-        <div><strong>Filters</strong><span>Filter saved jobs here. Source scans are in Sources.</span></div>
+        <div><strong>Filters</strong><span>These filters apply to the shared, deduplicated Priority queue. Search-run results below remain scoped to saved jobs.</span></div>
       </div>
       <div className="current-filter-controls">
         <input
