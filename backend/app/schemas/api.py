@@ -836,6 +836,14 @@ class OpportunitySummaryItem(BaseModel):
     official_url: str = ""
 
 
+class OpportunityEvaluationQueueRead(BaseModel):
+    ready: int
+    pending: int
+    queued: int
+    processing: int
+    failed: int
+
+
 class OpportunityCatalogSummaryRead(BaseModel):
     total_unique: int
     private_unique: int
@@ -846,7 +854,8 @@ class OpportunityCatalogSummaryRead(BaseModel):
     public_verified_open: int
     public_unknown_status_or_evidence: int
     favorites: int
-    recommendations_status: str
+    recommendations_status: Literal["ready", "calculating", "failed"]
+    evaluation_queue: OpportunityEvaluationQueueRead
     best_matches: list[OpportunitySummaryItem]
     recent: list[OpportunitySummaryItem]
 

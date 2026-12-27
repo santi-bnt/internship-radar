@@ -1,4 +1,5 @@
 import type { JobPage, Stats } from "@/lib/types";
+import type { Opportunity } from "@/lib/opportunities";
 
 type UnknownRecord = Record<string, unknown>;
 
@@ -21,6 +22,7 @@ function summaryItem(value: unknown): boolean {
 export function isStatsResponse(value: unknown): value is Stats {
   if (!record(value) || !record(value.opportunity_catalog)) return false;
   const catalog = value.opportunity_catalog;
+  const evaluationQueue = catalog.evaluation_queue;
   return [
     value.total_jobs, value.new_jobs, value.apply_today, value.review,
     value.needs_verification, value.not_eligible, value.low_match, value.closed,
@@ -31,7 +33,9 @@ export function isStatsResponse(value: unknown): value is Stats {
   ].every(count)
     && record(catalog.by_country)
     && record(catalog.by_category)
-    && (catalog.recommendations_status === "ready" || catalog.recommendations_status === "calculating")
+    && (catalog.recommendations_status === "ready" || catalog.recommendations_status === "calculating" || catalog.recommendations_status === "failed")
+    && record(evaluationQueue)
+    && [evaluationQueue.ready, evaluationQueue.pending, evaluationQueue.queued, evaluationQueue.processing, evaluationQueue.failed].every(count)
     && Array.isArray(catalog.best_matches)
     && catalog.best_matches.every(summaryItem)
     && Array.isArray(catalog.recent)
@@ -41,6 +45,22 @@ export function isStatsResponse(value: unknown): value is Stats {
 export function isJobPageResponse(value: unknown): value is JobPage {
   return record(value)
     && Array.isArray(value.items)
+    && count(value.total)
+    && Number.isInteger(value.page)
+    && Number(value.page) >= 1
+    && Number.isInteger(value.page_size)
+    && Number(value.page_size) >= 1;
+}
+
+export function isOpportunityPageResponse(value: unknown): value is { items: Opportunity[]; total: number; page: number; page_size: number } {
+  return record(value)
+    && Array.isArray(value.items)
+    && value.items.every((item) => record(item)
+      && typeof item.id === "number"
+      && typeof item.program === "string"
+      && typeof item.organization === "string"
+      && typeof item.official_url === "string"
+      && (item.fit_score === null || typeof item.fit_score === "number"))
     && count(value.total)
     && Number.isInteger(value.page)
     && Number(value.page) >= 1

@@ -1,4 +1,4 @@
-name: Public catalog migration compatibility tests
+name: Opportunity surface and migration checks
 
 on:
   pull_request:
@@ -9,6 +9,12 @@ on:
       - "backend/scripts/check_public_catalog_migration.py"
       - "backend/scripts/verify_public_catalog_migration_clone.py"
       - "backend/tests/test_public_catalog_*.py"
+      - "backend/tests/test_public_opportunity_catalog.py"
+      - "backend/app/services/shared_opportunities.py"
+      - "backend/app/opportunities_api.py"
+      - "backend/app/schemas/api.py"
+      - "frontend/**"
+      - "docs/opportunity-surface-consistency.md"
       - ".github/workflows/database-migrations.yml"
       - ".github/workflows/public-catalog-migration-tests.yml"
 
@@ -52,3 +58,30 @@ jobs:
           tests/test_public_catalog_workflow_guards.py
           tests/test_public_catalog_migration_preflight.py
           tests/test_public_catalog_revision_40_compatibility.py
+      - name: Test shared opportunity projection on isolated PostgreSQL
+        working-directory: backend
+        env:
+          TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/internship_radar_test
+          TEST_PSQL_URL: postgresql://postgres:postgres@localhost:5432/internship_radar_test
+        run: >-
+          python -m pytest -q -p no:cacheprovider
+          tests/test_public_opportunity_catalog.py
+          tests/test_public_catalog_api.py
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+      - name: Run frontend tests and lint
+        working-directory: frontend
+        run: |
+          npm test
+          npm run lint
+      - name: Build frontend and typecheck
+        working-directory: frontend
+        run: |
+          npm run build
+          npm run typecheck
