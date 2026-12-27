@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, delete, select, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -40,7 +41,12 @@ pytestmark = pytest.mark.skipif(
 
 
 def test_discovery_catalog_import_durable_personal_scoring_and_opportunity_surfaces(monkeypatch):
-    engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+    database_name = f"cloud_automation_{uuid4().hex}"
+    admin_engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+    with admin_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+        connection.execute(text(f'CREATE DATABASE "{database_name}"'))
+    admin_engine.dispose()
+    engine = create_engine(make_url(DATABASE_URL).set(database=database_name), pool_pre_ping=True)
     Base.metadata.create_all(engine)
     with engine.begin() as connection:
         connection.execute(text("CREATE TABLE IF NOT EXISTS alembic_version (version_num VARCHAR(32) NOT NULL)"))
@@ -143,8 +149,9 @@ def test_discovery_catalog_import_durable_personal_scoring_and_opportunity_surfa
             # can process each owner's isolated queue; discovery stays
             # scoped to its automation owner above.
             db.info.pop("owner_user_id", None)
-            assert enqueue_owner_evaluations(db, owner)["queued"] == 1
-            assert enqueue_owner_evaluations(db, other)["queued"] == 1
+            owner_queue = enqueue_owner_evaluations(db, owner)
+            other_queue = enqueue_owner_evaluations(db, other)
+            assert owner_queue["queued"] == other_queue["queued"] == 1
             queued_jobs = list(db.scalars(select(PublicOpportunityEvaluationJob).where(
                 PublicOpportunityEvaluationJob.owner_user_id.in_([owner, other]),
                 PublicOpportunityEvaluationJob.public_opportunity_id == row_id,
@@ -185,3 +192,7 @@ def test_discovery_catalog_import_durable_personal_scoring_and_opportunity_surfa
         else:
             app.dependency_overrides[get_db] = previous_override
         engine.dispose()
+        cleanup_engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+        with cleanup_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+            connection.execute(text(f'DROP DATABASE IF EXISTS "{database_name}" WITH (FORCE)'))
+        cleanup_engine.dispose()
