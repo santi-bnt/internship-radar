@@ -379,9 +379,13 @@ def test_tracked_timeout_persists_failed_endpoint_and_memory(monkeypatch):
 
 def test_soak_workflow_exposes_manual_smoke_without_schedules():
     workflow_path = Path(__file__).parents[2] / ".github" / "workflows" / "render-free-memory-soak.yml"
-    workflow = yaml.load(workflow_path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    workflow_source = workflow_path.read_text(encoding="utf-8")
+    workflow = yaml.load(workflow_source, Loader=yaml.BaseLoader)
 
-    assert set(workflow["on"]) == {"workflow_dispatch"}
+    assert set(workflow["on"]) == {"pull_request", "workflow_dispatch"}
+    assert "  schedule:" not in workflow_source
+    assert workflow["jobs"]["isolated-postgres-and-512m-container"]["if"] == "${{ github.event_name == 'pull_request' || inputs.confirm_isolated_postgres == 'yes' }}"
+    assert "github.event_name == 'pull_request' && 'smoke' || inputs.test_mode" in workflow_source
     inputs = workflow["on"]["workflow_dispatch"]["inputs"]
     assert inputs["confirm_isolated_postgres"]["default"] == "no"
     assert inputs["test_mode"]["options"] == ["smoke", "full"]
@@ -592,6 +596,7 @@ def test_full_benchmark_flow_handles_all_simulated_http_responses(monkeypatch, c
     assert ("GET", "/api/generated-resumes/10/pdf") in simulated_client.routes
     assert ("GET", "/api/generated-resumes/20/pdf") in simulated_client.routes
     assert ("GET", "/api/jobs") in simulated_client.routes
+    assert not any("kospie" in route.casefold() for _method, route in simulated_client.routes)
     capsys.readouterr()
 
 
