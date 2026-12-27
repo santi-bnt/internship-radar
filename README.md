@@ -13,7 +13,7 @@ November update: unified ATS/discovery pipeline (including Ashby), source observ
 - Add Job by URL with official-source enrichment, deduplication, SSRF protection and candidate-specific state.
 - Dashboard filters/sorting/navigation preservation, archive/restore, reversible Applied tracking and freshness revalidation.
 - More official employer adapters and conservative source health/retry scheduling.
-- User-reviewed local application assistant with split-screen controls and combined HTML + screenshot vision through loopback Ollama. Docker runs the local model; Chromium remains visible on the desktop. See [local setup](local-agent/README.md).
+- User-reviewed local application assistant with split-screen controls and combined HTML + screenshot vision through loopback Ollama. Docker runs the local model; Chromium remains visible on the desktop. See [local setup](local-agent/README.md)
 
 Start local vision on Windows by double-clicking `start-local-assistant.cmd`. Images and form analysis stay on the device; hosted profile/CV services remain part of your configured Radar installation. Missing evidence, legal questions, assessments and final submission require personal review.
 
