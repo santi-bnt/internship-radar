@@ -155,6 +155,17 @@ export interface Job {
   urgency: string;
   recycled_posting: boolean;
   analysis: Analysis | null;
+  current_profile_evaluation?: {
+    score: number | null;
+    eligibility_status: EligibilityState;
+    recommendation: Recommendation | string;
+    reasons: string[];
+    matched_skills: string[];
+    missing_required_skills: string[];
+    calculation_status: string;
+  } | null;
+  current_publication_status?: string | null;
+  current_publication_checked_at?: string | null;
 }
 
 export interface JobPage {

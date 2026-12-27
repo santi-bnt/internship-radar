@@ -61,6 +61,7 @@ def opportunity_page(
     db: Database,
     q: str = Query(default="", max_length=300),
     country: str = "",
+    metro_area: str = "",
     research_areas: str = "",
     program_type: str = "",
     profile_eligibility: str = "",
@@ -81,6 +82,7 @@ def opportunity_page(
     personal = dashboard.list_opportunities(db, owner)
     filters = {
         "country": country,
+        "metro_area": metro_area,
         "research_areas": research_areas,
         "program_type": program_type,
         "profile_eligibility": profile_eligibility,

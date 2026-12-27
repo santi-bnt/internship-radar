@@ -122,6 +122,16 @@ class AnalysisRead(ORMModel):
     analyzed_at: datetime
 
 
+class CurrentProfileEvaluationRead(BaseModel):
+    score: float | None = None
+    eligibility_status: str = "UNKNOWN"
+    recommendation: str = "Evaluation queued"
+    reasons: list[str] = Field(default_factory=list)
+    matched_skills: list[str] = Field(default_factory=list)
+    missing_required_skills: list[str] = Field(default_factory=list)
+    calculation_status: str = "ready"
+
+
 class JobRead(ORMModel):
     id: int
     external_id: str | None
@@ -233,6 +243,9 @@ class JobRead(ORMModel):
     urgency: str
     recycled_posting: bool
     analysis: AnalysisRead | None = None
+    current_profile_evaluation: CurrentProfileEvaluationRead | None = None
+    current_publication_status: str | None = None
+    current_publication_checked_at: datetime | None = None
 
 
 class JobURLImportRequest(BaseModel):

@@ -8,8 +8,7 @@ import { formatDate } from "@/lib/api";
 import { primaryEligibilityReason } from "@/lib/eligibility";
 import { displayedJobAction } from "@/lib/job-action";
 import { jobDetailHref } from "@/lib/job-navigation";
-
-const gdlMetro = /guadalajara|zapopan|tlaquepaque|tlajomulco|el salto|jalisco|\bgdl\b/i;
+import { isGuadalajaraMetro } from "@/lib/opportunities";
 
 export function JobTable({
   jobs,
@@ -60,15 +59,17 @@ export function JobTable({
                 </div>
                 <span className="subtext">{job.company}</span>
                 <div className="job-source-badges">
-                  {gdlMetro.test(`${job.location} ${job.city} ${job.region}`) && <span>Guadalajara Metro</span>}
+                  {isGuadalajaraMetro(job.location, job.city, job.region) && <span>Guadalajara Metro</span>}
                   {job.remote_scope === "MEXICO" && <span>Remote Mexico</span>}
                   {job.remote_scope === "LATAM" && <span>Remote LATAM</span>}
                   {job.remote_type === "Hybrid" && <span>Hybrid</span>}
                   {job.remote_type === "On-site" && <span>On-site</span>}
                   {job.official_domain && <span>Official source</span>}
-                  {job.official_status === "open" && job.verification_status === "verified" && <span>Verified open</span>}
-                  {job.analysis?.risk_flags.some((risk) => /sponsor|work permit/i.test(risk)) && <span>Sponsorship unclear</span>}
-                  {job.analysis?.risk_flags.some((risk) => /location restriction|remote location/i.test(risk)) && <span>Location restriction</span>}
+                  {(job.current_profile_evaluation
+                    ? job.current_publication_status === "Open"
+                    : job.official_status === "open" && job.verification_status === "verified") && <span>Verified open</span>}
+                  {!job.current_profile_evaluation && job.analysis?.risk_flags.some((risk) => /sponsor|work permit/i.test(risk)) && <span>Sponsorship unclear</span>}
+                  {!job.current_profile_evaluation && job.analysis?.risk_flags.some((risk) => /location restriction|remote location/i.test(risk)) && <span>Location restriction</span>}
                 </div>
               </td>
               <td>
@@ -78,19 +79,23 @@ export function JobTable({
               </td>
               <td>
                 <StatusBadge value={displayedJobAction(job)} />
-                {job.analysis && <EligibilityBadge value={job.analysis.eligibility_status} />}
+                {(job.current_profile_evaluation || job.analysis) && <EligibilityBadge value={job.current_profile_evaluation?.eligibility_status ?? job.analysis?.eligibility_status ?? "UNKNOWN"} />}
                 {job.force_apply_now_available && (
                   <span className="priority-pill">Apply Now · manual override</span>
                 )}
-                {job.analysis?.eligibility_status === "NOT_ELIGIBLE" && (
+                {!job.current_profile_evaluation && job.analysis?.eligibility_status === "NOT_ELIGIBLE" && (
                   <span className="eligibility-blocker">{primaryEligibilityReason(job)}</span>
                 )}
                 <span className="verification-line">
-                  {job.verification_status === "verified" && job.official_status === "open"
+                  {(job.current_profile_evaluation
+                    ? job.current_publication_status === "Open"
+                    : job.verification_status === "verified" && job.official_status === "open")
                     ? <><BadgeCheck size={12} /> Officially verified</>
-                    : job.urgency}
+                    : job.current_profile_evaluation ? "Publication status pending" : job.urgency}
                 </span>
-                <span className="subtext">Last verified: {job.last_verified_at ? formatDate(job.last_verified_at) : "Pending"}</span>
+                <span className="subtext">Last verified: {job.current_profile_evaluation
+                  ? job.current_publication_checked_at ? formatDate(job.current_publication_checked_at) : "Pending"
+                  : job.last_verified_at ? formatDate(job.last_verified_at) : "Pending"}</span>
               </td>
               {lifecycle === "applied" && (
                 <td>
@@ -104,7 +109,9 @@ export function JobTable({
                 </td>
               )}
               {lifecycle === "expired" && <td>{formatDate(job.application_deadline)}</td>}
-              <td className="number-cell score-number">{Math.round(job.analysis?.effective_score ?? job.analysis?.overall_score ?? 0)}</td>
+              <td className="number-cell score-number">{job.current_profile_evaluation
+                ? job.current_profile_evaluation.score === null ? "—" : Math.round(job.current_profile_evaluation.score)
+                : Math.round(job.analysis?.effective_score ?? job.analysis?.overall_score ?? 0)}</td>
               <td className="icon-cell">
                 {(lifecycle === "active" || lifecycle === "saved") && onMarkApplied && (
                   <button

@@ -110,9 +110,13 @@ def test_opportunities_http_page_uses_unified_catalog_and_geographic_filters():
             assert response.json()["total"] == summary["by_country"][country]
             assert len(response.json()["items"]) == 10
         guadalajara = client.get("/api/opportunities/page", params={"q": "Guadalajara", "country": "Mexico"})
+        zmg = client.get("/api/opportunities/page", params={"country": "Mexico", "metro_area": "Guadalajara ZMG", "page_size": 50})
         assert guadalajara.status_code == 200
         assert guadalajara.json()["total"] >= 22
         assert all(item["country"] == "Mexico" for item in guadalajara.json()["items"])
+        assert zmg.status_code == 200 and zmg.json()["total"] == summary["guadalajara_zmg"]
+        assert zmg.json()["total"] >= 22
+        assert all(item["country"] == "Mexico" for item in zmg.json()["items"])
         research = client.get("/api/opportunities/page", params={"program_type": "Research Internship"})
         industry = client.get("/api/opportunities/page", params={"program_type": "Industry Internship"})
         other = client.get("/api/opportunities/page", params={"country": "Other"})

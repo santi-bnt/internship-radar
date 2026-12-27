@@ -19,6 +19,7 @@ export type Opportunity = {
   supporting_urls: string[]; fit_score: number | null; fit_reasons: string[]; created_at: string; updated_at: string;
   employment_type: string; compatibility_level: string; compatibility_notes: string;
   profile_evaluation?: {score: number | null; eligibility_status: string; recommendation: string; reasons: string[]; matched_skills: string[]; missing_required_skills: string[]};
+  priority_reasons?: string[];
   materialized_job_id?: number | null;
   provenance?: {kind: string; verified_on?: string; urls?: string[]; note?: string};
 };
@@ -45,6 +46,10 @@ export function countryGroup(country: string): string {
   if (["canada", "ca"].includes(key)) return "Canada";
   if (["mexico", "mx"].includes(key)) return "Mexico";
   return europe.has(key) ? "Europe" : "Other";
+}
+export function isGuadalajaraMetro(...locations: Array<string | null | undefined>): boolean {
+  const normalized = locations.join(" ").normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  return /\b(guadalajara|zapopan|tlaquepaque|tonala|tlajomulco(?: de zuniga)?|el salto)\b/i.test(normalized);
 }
 export function filterOpportunities(values: Opportunity[], query: string, filters: Filters, sort: string): Opportunity[] {
   const terms = normalize(query).trim().split(/\s+/).filter(Boolean);

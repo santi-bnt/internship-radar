@@ -212,6 +212,9 @@ export type CurrentResultFilters = {
   eligibility: string;
   date: string;
   targetGroup: string;
+  country: string;
+  metroArea: string;
+  category: string;
 };
 
 export const EMPTY_CURRENT_FILTERS: CurrentResultFilters = {
@@ -223,16 +226,22 @@ export const EMPTY_CURRENT_FILTERS: CurrentResultFilters = {
   eligibility: "",
   date: "Any date",
   targetGroup: "",
+  country: "",
+  metroArea: "",
+  category: "",
 };
 
 export function readDashboardResultsState(search: string): {
   searchRunId: number | null;
   filters: CurrentResultFilters;
+  page: number;
 } {
   const params = new URLSearchParams(search);
   const ratingOrder = params.get("rating_order");
+  const page = Number(params.get("page") || 1);
   return {
     searchRunId: readActiveSearchId(search),
+    page: Number.isInteger(page) && page > 0 ? page : 1,
     filters: {
       q: params.get("q") ?? "",
       minScore: params.get("min_score") ?? "",
@@ -242,6 +251,9 @@ export function readDashboardResultsState(search: string): {
       eligibility: params.get("eligibility") ?? "",
       date: params.get("date") ?? "Any date",
       targetGroup: params.get("target_group") ?? "",
+      country: params.get("country") ?? "",
+      metroArea: params.get("metro_area") ?? "",
+      category: params.get("program_type") ?? "",
     },
   };
 }
@@ -249,6 +261,7 @@ export function readDashboardResultsState(search: string): {
 export function dashboardResultsPath(
   searchRunId: number | null,
   filters: CurrentResultFilters,
+  page = 1,
 ): string {
   const params = new URLSearchParams();
   if (searchRunId) params.set("search", String(searchRunId));
@@ -260,6 +273,10 @@ export function dashboardResultsPath(
   if (filters.eligibility) params.set("eligibility", filters.eligibility);
   if (filters.date !== "Any date") params.set("date", filters.date);
   if (filters.targetGroup) params.set("target_group", filters.targetGroup);
+  if (filters.country) params.set("country", filters.country);
+  if (filters.metroArea) params.set("metro_area", filters.metroArea);
+  if (filters.category) params.set("program_type", filters.category);
+  if (page > 1) params.set("page", String(page));
   return `/${params.size ? `?${params.toString()}` : ""}`;
 }
 
@@ -284,7 +301,26 @@ export function buildResultsQuery(
 export function buildPriorityResultsQuery(filters: CurrentResultFilters): string {
   const params = new URLSearchParams({
     page: "1",
-    page_size: "10",
+    page_size: "5",
+    sort: "Priority",
+  });
+  if (filters.q.trim()) params.set("q", filters.q.trim());
+  if (filters.minScore) params.set("min_score", filters.minScore);
+  if (filters.recommendation) params.set("recommendation", filters.recommendation);
+  if (filters.remoteType) params.set("remote_type", filters.remoteType);
+  if (filters.eligibility) params.set("profile_eligibility", filters.eligibility);
+  if (filters.date !== "Any date") params.set("date", filters.date);
+  if (filters.targetGroup) params.set("target_group", filters.targetGroup);
+  if (filters.country) params.set("country", filters.country);
+  if (filters.metroArea) params.set("metro_area", filters.metroArea);
+  if (filters.category) params.set("program_type", filters.category);
+  return `/api/opportunities/page?${params.toString()}`;
+}
+
+export function buildDashboardOpportunityQuery(filters: CurrentResultFilters, page = 1, pageSize = 50): string {
+  const params = new URLSearchParams({
+    page: String(page),
+    page_size: String(pageSize),
     sort: filters.ratingOrder === "lowest" ? "Lowest Match" : "Best Match",
   });
   if (filters.q.trim()) params.set("q", filters.q.trim());
@@ -294,5 +330,8 @@ export function buildPriorityResultsQuery(filters: CurrentResultFilters): string
   if (filters.eligibility) params.set("profile_eligibility", filters.eligibility);
   if (filters.date !== "Any date") params.set("date", filters.date);
   if (filters.targetGroup) params.set("target_group", filters.targetGroup);
+  if (filters.country) params.set("country", filters.country);
+  if (filters.metroArea) params.set("metro_area", filters.metroArea);
+  if (filters.category) params.set("program_type", filters.category);
   return `/api/opportunities/page?${params.toString()}`;
 }

@@ -18,11 +18,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { CurrentResultsFilters } from "@/components/CurrentResultsFilters";
 import { AddJobByUrl } from "@/components/AddJobByUrl";
-import { JobTable } from "@/components/JobTable";
+import { UnifiedOpportunityTable } from "@/components/UnifiedOpportunityTable";
 import { SearchResultsHeader } from "@/components/SearchResultsHeader";
 import { api, ApiError, formatDate } from "@/lib/api";
 import {
-  buildResultsQuery,
+  buildDashboardOpportunityQuery,
   buildPriorityResultsQuery,
   dashboardResultsPath,
   EMPTY_CURRENT_FILTERS,
@@ -39,13 +39,11 @@ import {
   dashboardCacheKey,
   dashboardOwnerId,
   InFlightRequestKeys,
-  isJobPageResponse,
   isOpportunityPageResponse,
   isStatsResponse,
 } from "@/lib/dashboard-contract";
 import { readRouteData, writeRouteData } from "@/lib/route-data-cache";
 import type {
-  JobPage,
   SearchRun,
   Stats,
   Profile,
@@ -80,13 +78,12 @@ const emptyStats: Stats = {
   },
 };
 
-const emptyJobs = (pageSize: number): JobPage => ({ items: [], total: 0, page: 1, page_size: pageSize });
 type OpportunityPage = { items: Opportunity[]; total: number; page: number; page_size: number };
 const emptyOpportunityPage = (pageSize: number): OpportunityPage => ({ items: [], total: 0, page: 1, page_size: pageSize });
 
 type DashboardData = {
   stats: Stats;
-  jobs: JobPage;
+  jobs: OpportunityPage;
   priorityJobs: OpportunityPage;
   activeSearchRun: SearchRun | null;
 };
@@ -100,7 +97,7 @@ class DashboardContractError extends Error {
 
 export default function DashboardPage() {
   const [stats, setStats] = useState<Stats>(emptyStats);
-  const [jobs, setJobs] = useState<JobPage>(emptyJobs(50));
+  const [jobs, setJobs] = useState<OpportunityPage>(emptyOpportunityPage(50));
   const [priorityJobs, setPriorityJobs] = useState<OpportunityPage>(emptyOpportunityPage(10));
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState("");
@@ -108,6 +105,7 @@ export default function DashboardPage() {
   const [activeSearchRun, setActiveSearchRun] = useState<SearchRun | null>(null);
   const [candidateName, setCandidateName] = useState("Candidate");
   const [resultFilters, setResultFilters] = useState<CurrentResultFilters>({ ...EMPTY_CURRENT_FILTERS });
+  const [tablePage, setTablePage] = useState(1);
   const [startupState, setStartupState] = useState<StartupState>("starting");
   const [startupElapsedMs, setStartupElapsedMs] = useState(0);
   const [startupAttempts, setStartupAttempts] = useState(0);
@@ -153,6 +151,7 @@ export default function DashboardPage() {
       const state = readDashboardResultsState(window.location.search);
       setActiveSearchRunId(state.searchRunId);
       setResultFilters(state.filters);
+      setTablePage(state.page);
     };
     syncFromUrl();
     window.addEventListener("popstate", syncFromUrl);
@@ -169,23 +168,24 @@ export default function DashboardPage() {
 
   useEffect(() => {
     if (activeSearchRunId === undefined) return;
-    const path = dashboardResultsPath(activeSearchRunId, resultFilters);
+    const path = dashboardResultsPath(activeSearchRunId, resultFilters, tablePage);
     if (`${window.location.pathname}${window.location.search}` !== path) {
       window.history.replaceState(window.history.state, "", path);
     }
-  }, [activeSearchRunId, resultFilters]);
+  }, [activeSearchRunId, resultFilters, tablePage]);
 
   const load = useCallback(async () => {
     if (activeSearchRunId === undefined || !ownerScopeReady) return;
-    const cacheKey = dashboardCacheKey(ownerScope, dashboardResultsPath(activeSearchRunId, resultFilters));
-    const requestSignature = cacheKey ?? `uncached:${dashboardResultsPath(activeSearchRunId, resultFilters)}`;
+    const currentPath = dashboardResultsPath(activeSearchRunId, resultFilters, tablePage);
+    const cacheKey = dashboardCacheKey(ownerScope, currentPath);
+    const requestSignature = cacheKey ?? `uncached:${currentPath}`;
     if (!inFlightLoads.current.start(requestSignature)) return;
     const requestId = ++latestLoad.current;
     const initialLoad = initialLoadPending.current;
     const cacheCandidate = cacheKey ? readRouteData<DashboardData>(cacheKey) : null;
     const cached = cacheCandidate
       && isStatsResponse(cacheCandidate.stats)
-      && isJobPageResponse(cacheCandidate.jobs)
+      && isOpportunityPageResponse(cacheCandidate.jobs)
       && isOpportunityPageResponse(cacheCandidate.priorityJobs)
       ? cacheCandidate
       : null;
@@ -204,20 +204,18 @@ export default function DashboardPage() {
     try {
       const scope = activeSearchRunId ? `?search_run_id=${activeSearchRunId}` : "";
       const statsPath = `/api/stats${scope}`;
-      const jobsPath = buildResultsQuery(activeSearchRunId, resultFilters, 50);
-      // Priority pins remain independent of the selected source-scan run, but
-      // the visible dashboard filters must apply to this section as well.
+      const jobsPath = buildDashboardOpportunityQuery(resultFilters, tablePage, 50);
       const priorityPath = buildPriorityResultsQuery(resultFilters);
       // Stagger dashboard reads so the small production database is not hit
       // by four simultaneous sessions whenever the screen refreshes.
       const statsData = await api<Stats>(statsPath);
-      const jobsData = await api<JobPage>(jobsPath);
+      const jobsData = await api<OpportunityPage>(jobsPath);
       const priorityData = await api<OpportunityPage>(priorityPath);
       const runData = activeSearchRunId
         ? await api<SearchRun>(`/api/search-runs/${activeSearchRunId}`)
         : null;
       if (requestId !== latestLoad.current) return;
-      if (!isStatsResponse(statsData) || !isJobPageResponse(jobsData) || !isOpportunityPageResponse(priorityData)) {
+      if (!isStatsResponse(statsData) || !isOpportunityPageResponse(jobsData) || !isOpportunityPageResponse(priorityData)) {
         throw new DashboardContractError();
       }
       setStats(statsData);
@@ -257,7 +255,7 @@ export default function DashboardPage() {
         initialLoadPending.current = false;
       }
       if (!cached) {
-        setJobs(emptyJobs(50));
+        setJobs(emptyOpportunityPage(50));
         setPriorityJobs(emptyOpportunityPage(10));
         setHasValidDashboardData(false);
       }
@@ -268,14 +266,14 @@ export default function DashboardPage() {
       inFlightLoads.current.finish(requestSignature);
       if (requestId === latestLoad.current && !initialLoadPending.current) setLoading(false);
     }
-  }, [activeSearchRunId, ownerScope, ownerScopeReady, resultFilters]);
+  }, [activeSearchRunId, ownerScope, ownerScopeReady, resultFilters, tablePage]);
 
   useEffect(() => {
     if (activeSearchRunId === undefined || !ownerScopeReady) return;
     const delay = resultFilters.q ? 220 : 0;
     const timer = window.setTimeout(() => void load(), delay);
     return () => window.clearTimeout(timer);
-  }, [activeSearchRunId, load, ownerScopeReady, resultFilters.q]);
+  }, [activeSearchRunId, load, ownerScopeReady, resultFilters.q, tablePage]);
 
   useEffect(() => {
     const refreshWhenVisible = () => {
@@ -305,6 +303,7 @@ export default function DashboardPage() {
   function setActiveRun(run: SearchRun | null) {
     const id = run?.id ?? null;
     window.history.pushState({}, "", dashboardResultsPath(id, EMPTY_CURRENT_FILTERS));
+    setTablePage(1);
     setActiveSearchRunId(id);
     setActiveSearchRun(run);
     setResultFilters({ ...EMPTY_CURRENT_FILTERS });
@@ -329,7 +328,7 @@ export default function DashboardPage() {
           <p className="eyebrow">Candidate overview</p>
           <h1>Good morning, {candidateName}</h1>
           <p className="page-subtitle">
-            {activeSearchRun ? "Viewing results from an earlier source scan." : "Browse and filter saved opportunities."}
+            {activeSearchRun ? "The selected source scan is shown separately; this dashboard keeps the full shared and saved opportunity view." : "Browse and filter shared and saved opportunities."}
           </p>
         </div>
         <div className="header-actions">
@@ -389,17 +388,16 @@ export default function DashboardPage() {
           <div><strong>{catalogNumber(stats.applications)}</strong><span>Your applications</span></div>
         </div>
         <div className="catalog-highlights">
-          <div><h3>Best profile matches</h3><p className="muted">Top six from the same filtered, deduplicated results as the Priority queue.</p>{priorityJobs.items.slice(0, 6).map((item) => <Link key={item.id} href={`/opportunities/${item.id}`}><strong>{item.program}</strong><span>{item.organization} · {item.country} · {item.fit_score === null ? "Evaluation pending" : `${item.fit_score}/100`} · {item.profile_evaluation?.eligibility_status || "UNKNOWN"}</span></Link>)}{!priorityJobs.items.length && (loading ? <p className="muted" role="status">Loading current profile matches…</p> : <p className="muted">No opportunities match the current filters.</p>)}</div>
           <div><h3>Recently added</h3>{catalog?.recent.length ? catalog.recent.map((item) => <Link key={`${item.id}:${item.official_url}`} href={summaryLink(item)}><strong>{item.program}</strong><span>{item.organization} · {item.country} · {item.status}</span></Link>) : <p className="muted">{hasValidDashboardData ? "No recent opportunities." : "Waiting for a valid dashboard response."}</p>}</div>
         </div>
         <p className="muted">Unknown or older than 30 days evidence is shown as pending and excluded from verified open counts. Evaluations: {catalog?.evaluation_queue.ready ?? 0} ready, {catalog?.evaluation_queue.queued ?? 0} queued, {catalog?.evaluation_queue.processing ?? 0} processing, {catalog?.evaluation_queue.failed ?? 0} failed.</p>
       </section>
 
-      <CurrentResultsFilters value={resultFilters} onChange={setResultFilters} />
+      <CurrentResultsFilters value={resultFilters} onChange={(next) => { setTablePage(1); setResultFilters(next); }} />
 
       <section className="content-section priority-section" aria-labelledby="priority-queue-title">
         <div className="section-heading">
-          <div><h2 id="priority-queue-title"><Siren size={17} /> Priority queue</h2><p>Top results from the shared catalog and your deduplicated saved opportunities, ranked with the current profile evaluation.</p></div>
+          <div><h2 id="priority-queue-title"><Siren size={17} /> Priority queue</h2><p>Shortlist ranked by current fit, eligibility, deadlines, target-company relevance, freshness and your application state.</p></div>
           <span className="priority-summary">{priorityJobs.total.toLocaleString()} matching</span>
         </div>
         {priorityJobs.items.length ? <div className="opportunity-grid">
@@ -409,6 +407,7 @@ export default function DashboardPage() {
             <p className="opportunity-org">{item.organization}{item.location ? ` · ${item.location}` : ""}</p>
             <p className="opportunity-caption">{item.program_type} · {item.status}</p>
             <p className="opportunity-caption">Eligibility: {item.profile_evaluation?.eligibility_status || "UNKNOWN"} · {item.profile_evaluation?.recommendation || "Review profile"}</p>
+            {item.priority_reasons?.length ? <p className="opportunity-caption">Why highlighted: {item.priority_reasons.join(" · ")}</p> : null}
             <Link className="button secondary" href={`/opportunities/${item.id}`}>View opportunity</Link>
           </article>)}
         </div> : <p className="muted">{loading ? "Loading ranked opportunities…" : "No opportunities match the current filters."}</p>}
@@ -417,29 +416,35 @@ export default function DashboardPage() {
       <section className="content-section">
         <div className="section-heading">
           <div>
-            <h2>{activeSearchRun ? "Results for this search" : "Saved job pipeline"}</h2>
-            <p>{activeSearchRun ? "Only private jobs connected to this source scan are shown." : "Private saved jobs and source-scan lifecycle. Shared catalog recommendations appear in the Priority queue above."}</p>
+            <h2>Saved job pipeline</h2>
+            <p>Public catalog opportunities and your private saved jobs, deduplicated and ranked by the current persistent profile evaluation.</p>
           </div>
-          <Link href={activeSearchRunId ? `/jobs?search=${activeSearchRunId}` : "/jobs"} className="text-link">View saved jobs <BriefcaseBusiness size={16} /></Link>
+          <Link href="/jobs" className="text-link">View saved jobs <BriefcaseBusiness size={16} /></Link>
         </div>
         <div className="filter-row current-company-filters" aria-label="Quick company filters">
           <span>Current results:</span>
           {["", "Target companies", "Oracle", "Semiconductors", "Cloud and data", "Robotics and automotive", "Other companies"].map((group) => (
-            <button key={group || "all"} className={`button ${resultFilters.targetGroup === group ? "primary" : "ghost"}`} onClick={() => setResultFilters((current) => ({ ...current, targetGroup: group }))}>{group || "All companies"}</button>
+            <button key={group || "all"} className={`button ${resultFilters.targetGroup === group ? "primary" : "ghost"}`} onClick={() => { setTablePage(1); setResultFilters((current) => ({ ...current, targetGroup: group })); }}>{group || "All companies"}</button>
           ))}
         </div>
         {loading ? (
           <div className="empty-state">Loading your radar…</div>
-        ) : activeSearchRun && jobs.items.length === 0 ? (
-          <div className="search-empty-state">
-            <Search size={27} />
-            <h3>No matching jobs found for this search.</h3>
-            <p>Try including LATAM or global remote, adding companies, including eligibility unknown, or expanding the posting age.</p>
-            <Link className="button primary" href="/jobs">Search saved jobs</Link>
-          </div>
         ) : (
-          <JobTable jobs={jobs.items} returnTo={dashboardResultsPath(activeSearchRunId ?? null, resultFilters)} />
+          <UnifiedOpportunityTable opportunities={jobs.items} />
         )}
+        <div className="section-heading dashboard-pagination">
+          <span>{jobs.total.toLocaleString()} matching opportunities · showing page {jobs.page} of {Math.max(1, Math.ceil(jobs.total / jobs.page_size))}</span>
+          <div className="filter-row">
+            <button className="button ghost" disabled={tablePage <= 1 || loading} onClick={() => setTablePage((current) => Math.max(1, current - 1))}>Previous</button>
+            <button className="button ghost" disabled={tablePage >= Math.max(1, Math.ceil(jobs.total / jobs.page_size)) || loading} onClick={() => setTablePage((current) => current + 1)}>Next</button>
+          </div>
+          <Link className="text-link" href={`/opportunities?${new URLSearchParams({
+            ...(resultFilters.country ? { country: resultFilters.country } : {}),
+            ...(resultFilters.metroArea ? { metro_area: resultFilters.metroArea } : {}),
+            ...(resultFilters.category ? { program_type: resultFilters.category } : {}),
+            ...(resultFilters.targetGroup ? { target_group: resultFilters.targetGroup } : {}),
+          }).toString()}`}>Open all filtered results</Link>
+        </div>
       </section>
 
       <section className="dashboard-strip">

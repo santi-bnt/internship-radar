@@ -70,6 +70,7 @@ from app.schemas.api import (
     EmailActionResult,
     ExtensionApplicationPayload,
     ExternalAIAuditRead,
+    CurrentProfileEvaluationRead,
     JobPage,
     JobRead,
     PublicOpportunityPage,
@@ -2304,7 +2305,18 @@ def list_jobs(
         .limit(page_size)
     )
     items = list(db.scalars(query).unique())
-    return JobPage(items=items, total=total, page=page, page_size=page_size)
+    from app.services.shared_opportunities import current_profile_evaluations_for_jobs
+
+    current_evaluations = current_profile_evaluations_for_jobs(db, user_id, items)
+    response_items = [
+        JobRead.model_validate(job).model_copy(update={
+            "current_profile_evaluation": (CurrentProfileEvaluationRead.model_validate(current_evaluations[job.id]["evaluation"]) if job.id in current_evaluations else None),
+            "current_publication_status": (current_evaluations[job.id]["publication_status"] if job.id in current_evaluations else None),
+            "current_publication_checked_at": (current_evaluations[job.id]["publication_checked_at"] if job.id in current_evaluations else None),
+        })
+        for job in items
+    ]
+    return JobPage(items=response_items, total=total, page=page, page_size=page_size)
 
 
 @app.post("/api/search-runs", response_model=SearchRunRead, status_code=202)
@@ -2514,7 +2526,14 @@ def get_job(
             job.analysis.matched_skills = matched
             job.analysis.missing_required_skills = missing_required
             db.commit()
-    return job
+    from app.services.shared_opportunities import current_profile_evaluations_for_jobs
+
+    current_evaluation = current_profile_evaluations_for_jobs(db, user_id, [job]).get(job.id)
+    return JobRead.model_validate(job).model_copy(update={
+        "current_profile_evaluation": CurrentProfileEvaluationRead.model_validate(current_evaluation["evaluation"]) if current_evaluation else None,
+        "current_publication_status": current_evaluation["publication_status"] if current_evaluation else None,
+        "current_publication_checked_at": current_evaluation["publication_checked_at"] if current_evaluation else None,
+    })
 
 
 @app.post("/api/santiago/opportunities/import")
