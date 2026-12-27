@@ -19,6 +19,13 @@ This change aligns the Dashboard's recommendation surfaces with the owner-scoped
 | Best Resume | Owner ResumeProfile and resume-generation service, selected for the active job/opportunity | This is a personal document workflow, not an independent opportunity ranking. |
 | Public Catalog route | Previously `/catalog` fetched raw unaffiliated public rows without profile evaluation or tracking | The route now redirects to `/opportunities`; the raw API remains for compatibility and catalog operations. |
 
+## Priority and ranking policy
+
+- The main opportunities table uses the current owner/profile/algorithm/opportunity-version evaluation, descending by score, and places rows with no current score after scored rows. Pending and failed evaluations remain visible with an explicit status; no previous score is substituted for a stale public evaluation.
+- Priority queue first honors a user pin or an explicit High/Very High personal priority. Those rows remain labeled as personally prioritized, including when evaluation is pending. Otherwise a current evaluated score ranks ahead of a pending score; the remaining factors are eligibility evidence, score band, deadline urgency, target-company match, current official verification, recency, and application state.
+- `NOT_ELIGIBLE`, a closed/expired publication status, and a past deadline are excluded from Priority queue. `UNKNOWN` eligibility is not treated as incompatible or eligible; the item may appear with a review warning. Stale or absent official-open evidence is shown as unknown, never as currently verified open.
+- Dashboard, the main table and geographic filters share the Mexico/ZMG classification and owner-scoped projection. The PostgreSQL workflow exercises these filters against an isolated service database.
+
 ## Causes and changes
 
 1. Dashboard Best profile matches combined legacy private `JobAnalysis` scores with migration 43 `PublicOpportunityEvaluation` scores.
@@ -35,3 +42,7 @@ This change aligns the Dashboard's recommendation surfaces with the owner-scoped
 The tests exercise the tracked 1,412-row public fixture, including 44 Mexico rows, 22 Guadalajara search matches, and US/Canada filters. Those are local fixture results, not production measurements. The user-reported production totals (1,478 unique, 64 Mexico, 5 Guadalajara ZMG, 373 US, 290 Canada, 57 verified open, 1,250 pending, 0 favorites, 84 applications) were not independently queried in this environment. No Neon connection was available, so the current production counts, country normalization in live rows, evaluation queue sizes, and age distribution of live evidence remain unverified.
 
 No workflow or schedule was enabled. Migration 43 remains unchanged; this branch adds no migration. Production activation still requires a separate reviewed deployment and read-only/live validation.
+
+## Follow-up: discovery and automation (outside this PR)
+
+Discovery remains separate from catalog display and ranking. The next change should connect the existing official-source discovery providers to the public catalog only after source-level validation and deduplication by stable identity, while preserving newer verification evidence on existing rows. It depends on the current public catalog schema, the idempotent catalog import contract, source credentials/rate limits where applicable, and the durable owner-scoped evaluation queue so newly imported rows are evaluated incrementally. Any scheduled runner must use the existing GitHub Actions controls, remain disabled until separately authorized, and must not call `init_db()` or act as the primary user. No discovery provider, credential, schedule, or production write is added here.

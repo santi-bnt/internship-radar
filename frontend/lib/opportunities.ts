@@ -20,6 +20,8 @@ export type Opportunity = {
   employment_type: string; compatibility_level: string; compatibility_notes: string;
   profile_evaluation?: {score: number | null; eligibility_status: string; recommendation: string; reasons: string[]; matched_skills: string[]; missing_required_skills: string[]};
   priority_reasons?: string[];
+  current_publication_status?: "Open" | "Closed" | "Unknown";
+  current_publication_checked_at?: string | null;
   materialized_job_id?: number | null;
   provenance?: {kind: string; verified_on?: string; urls?: string[]; note?: string};
 };

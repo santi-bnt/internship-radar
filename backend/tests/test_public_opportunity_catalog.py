@@ -806,7 +806,105 @@ def test_priority_queue_uses_eligibility_and_reasons_not_score_alone(engine):
 
     assert result["items"][0]["program"] == "Eligible target"
     assert "Eligibility confirmed" in result["items"][0]["priority_reasons"]
-    assert result["items"][1]["program"] == "Higher score blocked"
+    assert all(item["program"] != "Higher score blocked" for item in result["items"])
+
+
+def test_priority_queue_excludes_confirmed_blockers_and_gates_pending_scores(engine):
+    owner = "priority-safety-owner"
+    profile = UserProfile(
+        owner_user_id=owner, full_name="Synthetic", degree="Engineering", university="Example",
+        graduation_year=2028, gpa=3.5, nationality="Mexico", skills=["Python"],
+    )
+    now = datetime.now(timezone.utc)
+    with Session(engine) as db:
+        db.add(profile)
+        db.flush()
+        rows = [
+            PublicOpportunity(source_key="priority-safety", external_key="eligible", company="Example", title="Eligible scored",
+                description="Role", location="Guadalajara, Mexico", country="Mexico", category="job", official_url="https://example.org/eligible-scored",
+                status="open", evidence_source="Official board", evidence_url="https://example.org/eligible-scored", evidence_checked_at=now,
+                deadline=date.today() + timedelta(days=8), payload_hash="1" * 64),
+            PublicOpportunity(source_key="priority-safety", external_key="unknown", company="Example", title="Unknown eligibility scored",
+                description="Role", location="Puerto Vallarta, Mexico", country="Mexico", category="job", official_url="https://example.org/unknown-scored",
+                status="unknown", evidence_source="", evidence_url="", payload_hash="2" * 64),
+            PublicOpportunity(source_key="priority-safety", external_key="ineligible", company="Example", title="Confirmed incompatible",
+                description="Role", location="United States", country="United States", category="job", official_url="https://example.org/ineligible",
+                status="open", evidence_source="Official board", evidence_url="https://example.org/ineligible", evidence_checked_at=now,
+                payload_hash="3" * 64),
+            PublicOpportunity(source_key="priority-safety", external_key="closed", company="Example", title="Closed posting",
+                description="Role", location="Canada", country="Canada", category="job", official_url="https://example.org/closed",
+                status="closed", evidence_source="Official board", evidence_url="https://example.org/closed", evidence_checked_at=now,
+                payload_hash="4" * 64),
+            PublicOpportunity(source_key="priority-safety", external_key="expired", company="Example", title="Expired deadline",
+                description="Role", location="Canada", country="Canada", category="job", official_url="https://example.org/expired",
+                status="open", evidence_source="Official board", evidence_url="https://example.org/expired", evidence_checked_at=now,
+                deadline=date.today() - timedelta(days=1), payload_hash="5" * 64),
+            PublicOpportunity(source_key="priority-safety", external_key="pending", company="Intel", title="Pending target score",
+                description="Role", location="Mexico", country="Mexico", category="job", official_url="https://example.org/pending-target",
+                status="unknown", evidence_source="", evidence_url="", payload_hash="6" * 64),
+            PublicOpportunity(source_key="priority-safety", external_key="pinned-pending", company="NVIDIA", title="Personally prioritized pending score",
+                description="Role", location="Mexico", country="Mexico", category="job", official_url="https://example.org/pinned-pending",
+                status="unknown", evidence_source="", evidence_url="", payload_hash="7" * 64),
+        ]
+        db.add_all(rows)
+        db.flush()
+        for row, score, eligibility in (
+            (rows[0], 82, "ELIGIBLE"),
+            (rows[1], 75, "UNKNOWN"),
+            (rows[2], 100, "NOT_ELIGIBLE"),
+            (rows[3], 99, "ELIGIBLE"),
+            (rows[4], 98, "ELIGIBLE"),
+        ):
+            db.add(PublicOpportunityEvaluation(
+                owner_user_id=owner, public_opportunity_id=row.id, profile_version=profile_version(profile, None),
+                opportunity_version=row.payload_hash, algorithm_version=ALGORITHM_VERSION, score=score,
+                eligibility_status=eligibility, recommendation="Review", result={
+                    "score": score, "eligibility_status": eligibility, "recommendation": "Review",
+                    "reasons": [], "matched_skills": [], "missing_required_skills": [],
+                }, evaluated_at=now, valid_until=now + timedelta(days=1),
+            ))
+        db.add(PublicOpportunityTracking(
+            owner_user_id=owner, public_opportunity_id=rows[6].id, details={"priority": "High"},
+        ))
+        db.commit()
+
+        priority = shared_opportunities.page_for_owner(db, owner, sort="Priority", page_size=20, enqueue=False)
+        table = shared_opportunities.page_for_owner(db, owner, sort="Best Match", page_size=20, enqueue=False)
+
+    priority_names = [item["program"] for item in priority["items"]]
+    assert priority_names[0] == "Personally prioritized pending score"
+    assert "Marked high priority by you" in priority["items"][0]["priority_reasons"]
+    assert any("Score pending" in reason for reason in priority["items"][0]["priority_reasons"])
+    assert priority_names.index("Eligible scored") < priority_names.index("Unknown eligibility scored")
+    assert priority_names.index("Unknown eligibility scored") < priority_names.index("Pending target score")
+    assert "Eligibility unknown; review requirements" in priority["items"][priority_names.index("Unknown eligibility scored")]["priority_reasons"]
+    assert not {"Confirmed incompatible", "Closed posting", "Expired deadline"}.intersection(priority_names)
+
+    table_scores = [item["fit_score"] for item in table["items"]]
+    numeric_scores = [score for score in table_scores if score is not None]
+    assert numeric_scores == sorted(numeric_scores, reverse=True)
+    assert table_scores[-2:] == [None, None]
+    assert all(item["profile_evaluation"]["calculation_status"] == "queued" for item in table["items"] if item["fit_score"] is None)
+    by_name = {item["program"]: item for item in table["items"]}
+    assert by_name["Closed posting"]["current_publication_status"] == "Closed"
+    assert by_name["Unknown eligibility scored"]["profile_evaluation"]["eligibility_status"] == "UNKNOWN"
+
+
+def test_private_publication_projection_does_not_relabel_stale_or_unverified_open_as_current():
+    now = datetime.now(timezone.utc)
+    assert shared_opportunities._private_publication_projection({
+        "official_status": "open", "verified_from_source": "Official employer site", "last_verified_at": now,
+    }) == ("Open", now)
+    status, _checked = shared_opportunities._private_publication_projection({
+        "official_status": "open", "verified_from_source": "Official employer site",
+        "last_verified_at": now - timedelta(days=45),
+    })
+    assert status == "Unknown"
+    status, _checked = shared_opportunities._private_publication_projection({
+        "official_status": "open", "last_verified_at": now,
+    })
+    assert status == "Unknown"
+    assert shared_opportunities._private_publication_projection({"official_status": "closed"})[0] == "Closed"
 
 
 def test_profile_content_changes_invalidate_durable_evaluations(engine, monkeypatch):
