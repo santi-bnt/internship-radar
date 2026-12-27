@@ -10,6 +10,7 @@ on:
       - "backend/scripts/verify_public_catalog_migration_clone.py"
       - "backend/tests/test_public_catalog_*.py"
       - "backend/tests/test_public_opportunity_catalog.py"
+      - "backend/tests/test_priority_geography_postgres.py"
       - "backend/app/services/shared_opportunities.py"
       - "backend/app/opportunities_api.py"
       - "backend/app/schemas/api.py"
