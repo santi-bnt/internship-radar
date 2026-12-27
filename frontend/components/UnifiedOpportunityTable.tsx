@@ -37,9 +37,8 @@ export function UnifiedOpportunityTable({
           {opportunities.map((opportunity) => {
             const evaluation = opportunity.profile_evaluation;
             const score = evaluation?.score ?? opportunity.fit_score;
-            const checked = opportunity.provenance?.verified_on;
-            const verifiedOpen = opportunity.status === "Open" && checked
-              && Date.now() - Date.parse(checked) <= 30 * 24 * 60 * 60 * 1000;
+            const checked = opportunity.current_publication_checked_at || opportunity.provenance?.verified_on;
+            const verifiedOpen = opportunity.current_publication_status === "Open";
             const action = recommendation(opportunity);
             const metro = isGuadalajaraMetro(opportunity.city, opportunity.location);
             return (
@@ -56,7 +55,7 @@ export function UnifiedOpportunityTable({
                     {opportunity.location?.toLowerCase().includes("remote") && <span>Remote</span>}
                     {opportunity.program_type.includes("Research") && <span>Research</span>}
                     {verifiedOpen && <span>Verified open</span>}
-                    {!verifiedOpen && <span>Publication status pending or stale</span>}
+                    {!verifiedOpen && <span>Publication status unknown or stale</span>}
                   </div>
                 </td>
                 <td>
