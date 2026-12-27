@@ -27,8 +27,10 @@ BACKEND_NAME = "internship-radar-memory-soak"
 BASE_URL = "http://127.0.0.1:18080"
 OWNER_A = "memory-soak-owner-a"
 OWNER_B = "memory-soak-owner-b"
+OWNER_KOSPIE = "memory-soak-kospie-owner"
 EMAIL_A = "memory-a@example.test"
 EMAIL_B = "memory-b@example.test"
+EMAIL_KOSPIE = "memory-kospie@example.test"
 TEST_SECRET = "isolated-memory-soak-signing-secret"
 TEST_INTERNAL_SECRET = "isolated-memory-soak-internal-secret"
 TEST_TOKEN_TTL_SECONDS = 90
@@ -53,6 +55,14 @@ def safe_database_guard() -> None:
         raise RuntimeError("Refusing destructive fixture setup: DATABASE_URL must point to local disposable PostgreSQL.")
 
 
+def reset_database_schema() -> None:
+    """Reset only the guarded disposable PostgreSQL schema between scales."""
+    safe_database_guard()
+    with engine.begin() as connection:
+        connection.exec_driver_sql("DROP SCHEMA public CASCADE")
+        connection.exec_driver_sql("CREATE SCHEMA public")
+
+
 def synthetic_profile(owner: str, *, skills: list[str]) -> tuple[UserProfile, ResumeProfile]:
     evidence_label = "Relevant Skills" if skills else "No Recorded Skills"
     profile = UserProfile(
@@ -72,6 +82,7 @@ def synthetic_profile(owner: str, *, skills: list[str]) -> tuple[UserProfile, Re
         user_id=owner,
         full_name="Synthetic Memory Candidate",
         email="synthetic@example.test",
+        location="Guadalajara, Jalisco, Mexico",
         headline="Robotics and Digital Systems Engineering Student",
         education_json=[{
             "institution": "Synthetic Test University",
@@ -82,6 +93,13 @@ def synthetic_profile(owner: str, *, skills: list[str]) -> tuple[UserProfile, Re
             "coursework": ["Embedded Systems", "Control Systems"],
         }],
         skills_json=skills,
+        experience_json=[],
+        coursework_json=["Embedded Systems", "Control Systems"],
+        certifications_json=[],
+        languages_json=[],
+        language_credentials_json=[],
+        github_evidence_json=[],
+        forbidden_claims_json=[],
         projects_json=[{
             "name": f"Synthetic {evidence_label} Project",
             "technologies": list(skills),
@@ -91,9 +109,69 @@ def synthetic_profile(owner: str, *, skills: list[str]) -> tuple[UserProfile, Re
     return profile, resume
 
 
+def synthetic_resume_studio_projects() -> list[dict]:
+    return [
+        {
+            "name": "Synthetic Embedded Control System",
+            "technologies": ["Python", "C++", "Robotics", "Control Systems"],
+            "bullets": [
+                "Implemented a synthetic controller that integrated simulated sensors and actuators through bounded interfaces and repeatable state transitions.",
+                "Validated control behavior with deterministic tests, recorded measurements, and automated checks across multiple simulated operating conditions.",
+            ],
+        },
+        {
+            "name": "Synthetic Telemetry Gateway",
+            "technologies": ["Python", "C++", "Robotics"],
+            "bullets": [
+                "Built a synthetic message router connecting controller records, sensor samples, and application services through documented interfaces.",
+                "Tested serial framing, malformed input recovery, and stable message delivery with isolated benchmark data and repeatable test runs.",
+            ],
+        },
+    ]
+
+
+def synthetic_kospie_profile() -> tuple[UserProfile, ResumeProfile]:
+    skills = ["FreeRTOS", "Microcontrollers", "Robotics", "Python", "C++", "Verilog", "FPGA", "UART"]
+    profile, resume = synthetic_profile(OWNER_KOSPIE, skills=skills)
+    resume.projects_json = [
+        {
+            "name": "Synthetic Embedded Controller",
+            "technologies": ["FreeRTOS", "Microcontrollers", "C++"],
+            "bullets": [
+                "Implemented a synthetic task scheduler that coordinated sensor acquisition and actuator updates under repeatable timing constraints.",
+                "Validated scheduled control behavior in an isolated fixture using deterministic signals and recorded timing measurements for every test cycle.",
+            ],
+        },
+        {
+            "name": "Synthetic Telemetry Gateway",
+            "technologies": ["Microcontrollers", "UART", "Python"],
+            "bullets": [
+                "Built a synthetic telemetry bridge that framed controller messages, logged sensor samples, and retried dropped packets through a serial interface.",
+                "Tested error recovery with malformed frames and verified deterministic delivery behavior using repeatable isolated benchmark inputs.",
+            ],
+        },
+        {
+            "name": "Synthetic FPGA Interface",
+            "technologies": ["FPGA", "Verilog", "UART"],
+            "bullets": [
+                "Designed a synthetic FPGA register interface in Verilog to expose actuator commands, sensor status, and configuration values to software.",
+                "Validated interface transactions with a deterministic testbench covering read, write, reset, and invalid address behavior.",
+            ],
+        },
+        {
+            "name": "Synthetic Robotics Control Platform",
+            "technologies": ["Robotics", "C++", "Python"],
+            "bullets": [
+                "Integrated simulated sensor and actuator modules into a control platform with safe command bounds and reproducible state transitions.",
+                "Measured system repeatability across control cycles using generated inputs and recorded outcomes in synthetic benchmark logs.",
+            ],
+        },
+    ]
+    return profile, resume
+
+
 def seed_database(size: int) -> dict[str, int]:
-    safe_database_guard()
-    Base.metadata.drop_all(engine)
+    reset_database_schema()
     Base.metadata.create_all(engine)
     mexico = round(size * 44 / 1412)
     united_states = round(size * 356 / 1412)
@@ -131,17 +209,27 @@ def seed_database(size: int) -> dict[str, int]:
             payload_hash=f"{index:064x}",
         ))
     profile_a, resume_a = synthetic_profile(OWNER_A, skills=["Python", "C++", "Robotics", "Control Systems"])
+    resume_studio_projects = synthetic_resume_studio_projects()
+    resume_a.projects_json = resume_studio_projects
+    profile_a.projects = [
+        {"name": item["name"], "details": "Isolated synthetic project evidence."}
+        for item in resume_studio_projects
+    ]
     profile_b, resume_b = synthetic_profile(OWNER_B, skills=["Music History"])
+    profile_kospie, resume_kospie = synthetic_kospie_profile()
     from sqlalchemy.orm import Session
 
     with Session(engine) as db:
         db.add_all([
             AuthorizedAccount(user_id=OWNER_A, email=EMAIL_A, provider="google", is_active=True),
             AuthorizedAccount(user_id=OWNER_B, email=EMAIL_B, provider="google", is_active=True),
+            AuthorizedAccount(user_id=OWNER_KOSPIE, email=EMAIL_KOSPIE, provider="google", is_active=True),
             profile_a,
             profile_b,
+            profile_kospie,
             resume_a,
             resume_b,
+            resume_kospie,
         ])
         db.add_all(rows)
         db.flush()
@@ -175,7 +263,7 @@ def start_backend(image: str, report: dict | None = None) -> None:
         "-e", f"USER_IDENTITY_SIGNING_SECRET={TEST_SECRET}",
         "-e", f"PRIMARY_USER_ID={OWNER_A}",
         "-e", f"AUTHORIZED_USER_EMAILS={EMAIL_A},{EMAIL_B}",
-        "-e", f'CANDIDATE_ACCOUNT_IDS={{"{EMAIL_B}":"{OWNER_B}"}}',
+        "-e", f'CANDIDATE_ACCOUNT_IDS={{"{EMAIL_B}":"{OWNER_B}","{EMAIL_KOSPIE}":"{OWNER_KOSPIE}"}}',
         "-e", "SCHEDULER_ENABLED=false", "-e", "SEARCH_SCHEDULER_ENABLED=false",
         "-e", "LOCAL_DEVELOPMENT_MODE=false", "-e", "RESUME_GENERATION_GLOBAL_CONCURRENCY=1",
         image,
@@ -365,7 +453,7 @@ def capture_container_diagnostics(report: dict, phase: str) -> None:
 
 def safe_error(exc: Exception) -> dict[str, str]:
     message = str(exc)[:2000]
-    for value in (TEST_SECRET, TEST_INTERNAL_SECRET, EMAIL_A, EMAIL_B, OWNER_A, OWNER_B):
+    for value in (TEST_SECRET, TEST_INTERNAL_SECRET, EMAIL_A, EMAIL_B, EMAIL_KOSPIE, OWNER_A, OWNER_B, OWNER_KOSPIE):
         message = message.replace(value, "[redacted]")
     message = re.sub(
         r"(?i)(postgres(?:ql)?(?:\+[a-z0-9_]+)?://)[^\s/@]+:[^\s/@]+@",
@@ -374,6 +462,33 @@ def safe_error(exc: Exception) -> dict[str, str]:
     )
     message = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "[email]", message)
     return {"type": type(exc).__name__, "message": message}
+
+
+def safe_http_error_detail(response: httpx.Response) -> str | list[dict[str, str]] | None:
+    """Record validation messages without retaining submitted values or response bodies."""
+    try:
+        payload = response.json()
+    except (ValueError, json.JSONDecodeError):
+        return None
+    detail = payload.get("detail") if isinstance(payload, dict) else None
+    if isinstance(detail, str):
+        return safe_error(RuntimeError(detail))["message"][:500]
+    if isinstance(detail, list):
+        sanitized: list[dict[str, str]] = []
+        for item in detail[:10]:
+            if not isinstance(item, dict):
+                continue
+            parts = item.get("loc", [])
+            location = ".".join(str(part)[:80] for part in parts if isinstance(part, (str, int))) if isinstance(parts, list) else ""
+            message = item.get("msg")
+            error_type = item.get("type")
+            sanitized.append({
+                "location": location[:240],
+                "message": safe_error(RuntimeError(str(message)))["message"][:300] if message else "Validation failed.",
+                "type": str(error_type)[:120] if error_type else "validation_error",
+            })
+        return sanitized
+    return None
 
 
 def route_name(path: str) -> str:
@@ -400,6 +515,11 @@ def selected_sizes(mode: str, configured: str) -> list[int]:
     if mode == "smoke":
         return [1412]
     return [int(item) for item in configured.split(",")]
+
+
+def public_opportunity_api_id(database_id: int) -> int:
+    """Public catalog IDs use the negative namespace to distinguish private jobs."""
+    return -int(database_id)
 
 
 def persist_report(report: dict) -> None:
@@ -453,6 +573,15 @@ def request(
     elapsed = time.perf_counter() - started
     attempt.update({"status": response.status_code, "duration_ms": round(elapsed * 1000, 1),
                     "request_id": response.headers.get("x-request-id")})
+    if response.status_code >= 400:
+        detail = safe_http_error_detail(response)
+        if detail is not None:
+            attempt["error_detail"] = detail
+        if report is not None:
+            report["failed_request"] = {
+                "method": attempt["method"], "route": attempt["route"],
+                "status": response.status_code, "error_detail": detail,
+            }
     if report is not None:
         failed = report.get("failed_request")
         if (
@@ -520,6 +649,15 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
         if worker_result.get("completed") != size * 2 or worker_result.get("failed"):
             raise RuntimeError(f"Persistent evaluation batch did not finish the isolated fixture: {worker_result}")
         results["persistent_evaluation_batch"] = worker_result
+        noop_output = run([
+            "docker", "exec", "--workdir", "/app", BACKEND_NAME,
+            "python", "-m", "scripts.process_public_opportunity_evaluations",
+            "--batch-size", "100", "--max-batches", str(batch_limit), "--no-enqueue",
+        ])
+        noop_result = json.loads(noop_output)
+        if noop_result.get("claimed") != 0 or noop_result.get("completed") != 0 or noop_result.get("failed"):
+            raise RuntimeError(f"Unchanged evaluations were recalculated by an idempotent batch: {noop_result}")
+        results["unchanged_evaluation_batch"] = noop_result
         first, first_elapsed = request(client, "/api/opportunities/page?q=Robotics%20Embedded%20Internship&page_size=1", identity_headers(EMAIL_A, OWNER_A), report=report)
         second, second_elapsed = request(client, "/api/opportunities/page?q=Robotics%20Embedded%20Internship&page_size=1", identity_headers(EMAIL_B, OWNER_B), report=report)
         if first.status_code != 200 or second.status_code != 200:
@@ -541,6 +679,83 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
             "owner_a_cold_or_warm_latency_ms": round(first_elapsed * 1000, 1),
             "owner_b_cold_or_warm_latency_ms": round(second_elapsed * 1000, 1),
         }
+        persistence_query = (
+            f"/api/opportunities/page?q=Synthetic%20Opportunity%20{size - 1}&country=Europe&page_size=1"
+        )
+        score_snapshots = []
+        for email, owner in ((EMAIL_A, OWNER_A), (EMAIL_B, OWNER_B)):
+            response, _ = request(client, persistence_query, identity_headers(email, owner), report=report)
+            items = response.json().get("items", []) if response.status_code == 200 else []
+            if len(items) != 1 or items[0].get("fit_score") is None:
+                raise RuntimeError("Persisted score snapshot opportunity was not available for both profiles.")
+            score_snapshots.append({"id": items[0]["id"], "score": items[0]["fit_score"]})
+        if score_snapshots[0]["id"] != score_snapshots[1]["id"]:
+            raise RuntimeError("Score persistence snapshot did not select one shared opportunity for both profiles.")
+        results["score_persistence_snapshot"] = {
+            "opportunity_id": score_snapshots[0]["id"],
+            "owner_a": score_snapshots[0]["score"],
+            "owner_b": score_snapshots[1]["score"],
+        }
+        if size == 10000:
+            from sqlalchemy.orm import Session
+
+            incremental = PublicOpportunity(
+                source_key="synthetic-memory-soak-incremental",
+                external_key=f"incremental-{size}",
+                company="Synthetic Incremental Company",
+                title="Synthetic Incremental Firmware Internship",
+                description="Synthetic test only. Required skills: Python, robotics, embedded systems.",
+                location="Guadalajara, Jalisco, Mexico",
+                country="Mexico",
+                category="research",
+                official_url=f"https://example.test/opportunities/{size}/incremental",
+                status="unknown",
+                evidence_source="",
+                evidence_url="",
+                payload_hash=hashlib.sha256(f"incremental-{size}".encode()).hexdigest(),
+            )
+            with Session(engine) as db:
+                db.add(incremental)
+                db.commit()
+                db.refresh(incremental)
+                incremental_id = incremental.id
+            incremental_query = (
+                "/api/opportunities/page?q=Synthetic%20Incremental%20Firmware%20Internship"
+                "&program_type=Research%20Internship&page_size=1"
+            )
+            for email, owner in ((EMAIL_A, OWNER_A), (EMAIL_B, OWNER_B)):
+                queued_response, _ = request(client, incremental_query, identity_headers(email, owner), report=report)
+                if queued_response.status_code != 200 or not queued_response.json().get("items"):
+                    raise RuntimeError("New opportunity did not enter the per-profile evaluation path.")
+            incremental_output = run([
+                "docker", "exec", "--workdir", "/app", BACKEND_NAME,
+                "python", "-m", "scripts.process_public_opportunity_evaluations",
+                "--batch-size", "10", "--max-batches", "1", "--no-enqueue",
+            ])
+            incremental_result = json.loads(incremental_output)
+            if incremental_result.get("completed") != 2 or incremental_result.get("failed"):
+                raise RuntimeError(f"New opportunity was not evaluated incrementally for both profiles: {incremental_result}")
+            incremental_scores = []
+            expected_api_id = public_opportunity_api_id(incremental_id)
+            returned_api_ids = []
+            for email, owner in ((EMAIL_A, OWNER_A), (EMAIL_B, OWNER_B)):
+                evaluated, _ = request(client, incremental_query, identity_headers(email, owner), report=report)
+                items = evaluated.json().get("items", []) if evaluated.status_code == 200 else []
+                returned_api_ids.append(items[0].get("id") if len(items) == 1 else None)
+                if len(items) != 1 or items[0].get("id") != expected_api_id:
+                    raise RuntimeError(
+                        "Incremental evaluation returned an unexpected public opportunity identity: "
+                        f"expected_api_id={expected_api_id}, returned_api_ids={returned_api_ids}."
+                    )
+                incremental_scores.append(items[0].get("fit_score"))
+            results["incremental_evaluation"] = {
+                "new_opportunity_database_id": incremental_id,
+                "new_opportunity_api_id": expected_api_id,
+                "returned_api_ids": returned_api_ids,
+                "completed": incremental_result["completed"],
+                "owner_a_score": incremental_scores[0],
+                "owner_b_score": incremental_scores[1],
+            }
         favorite_a, _ = request(client, "/api/opportunities/page?favorite=true&page_size=5", identity_headers(EMAIL_A, OWNER_A), report=report)
         favorite_b, _ = request(client, "/api/opportunities/page?favorite=true&page_size=5", identity_headers(EMAIL_B, OWNER_B), report=report)
         if favorite_a.status_code != 200 or favorite_b.status_code != 200 or favorite_a.json()["total"] != 1 or favorite_b.json()["total"] != 0:
@@ -584,9 +799,10 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
             response, _ = request(client, path, identity_headers(EMAIL_A, OWNER_A), report=report)
             if response.status_code != 200:
                 raise RuntimeError(f"Synthetic user feature probe failed for {path.split('?')[0]} with {response.status_code}.")
-        kospie, _ = request(client, "/api/kospie/analyze", identity_headers(EMAIL_A, OWNER_A), method="POST", report=report)
+        kospie, _ = request(client, "/api/kospie/analyze", identity_headers(EMAIL_KOSPIE, OWNER_KOSPIE), method="POST", report=report)
         if kospie.status_code != 200:
-            raise RuntimeError(f"Synthetic KOSPIE analysis failed with {kospie.status_code}.")
+            detail = report.get("requests", [{}])[-1].get("error_detail", "unavailable")
+            raise RuntimeError(f"Synthetic KOSPIE analysis failed with {kospie.status_code}: {detail}")
         results["resume_studio_best_resume_kospie_applications"] = "passed"
         if size == 1412:
             studio, _ = request(client, "/api/resume-studio/resumes", identity_headers(EMAIL_A, OWNER_A), method="POST", report=report)
@@ -608,8 +824,20 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
                 if history.status_code != 200 or not history.json():
                     raise RuntimeError("Synthetic Best Resume generation history is unavailable.")
                 best_version = history.json()[0]
+            report["best_resume_generation"] = {"status": best_version.get("status")}
             if best_version.get("status") != "compiled" or not best_version.get("pdf_url"):
-                raise RuntimeError("Synthetic Best Resume did not finish PDF generation.")
+                generation_error = best_version.get("generation_error")
+                details = ""
+                if generation_error:
+                    sanitized_error = safe_error(
+                        RuntimeError(str(generation_error))
+                    )
+                    report["best_resume_generation"]["error"] = sanitized_error
+                    details = f"; {sanitized_error['message']}"
+                persist_report(report)
+                raise RuntimeError(
+                    f"Synthetic Best Resume generation ended with {best_version.get('status') or 'unknown'}{details}."
+                )
             best_pdf, _ = request(client, best_version["pdf_url"], identity_headers(EMAIL_A, OWNER_A), report=report)
             if best_pdf.status_code != 200 or not best_pdf.content.startswith(b"%PDF"):
                 raise RuntimeError("Synthetic Best Resume PDF download failed.")
@@ -713,10 +941,44 @@ def main() -> int:
                 except httpx.HTTPError:
                     time.sleep(1)
             restarted, elapsed = request(client, "/api/stats", identity_headers(EMAIL_A, OWNER_A), report=report)
-        expected_final_size = sizes[-1]
+        expected_final_size = sizes[-1] + (1 if sizes[-1] == 10000 else 0)
         if restarted.status_code != 200 or restarted.json()["opportunity_catalog"]["total_unique"] != expected_final_size:
             raise RuntimeError("Persistent PostgreSQL catalog did not survive full backend restart.")
+        persisted_scores = report["scale"][-1]["score_persistence_snapshot"]
+        score_query = (
+            f"/api/opportunities/page?q=Synthetic%20Opportunity%20{sizes[-1] - 1}"
+            "&country=Europe&page_size=1"
+        )
+        after_restart = []
+        observed_scores = []
+        with httpx.Client() as client:
+            for email, owner in ((EMAIL_A, OWNER_A), (EMAIL_B, OWNER_B)):
+                response, _ = request(client, score_query, identity_headers(email, owner), report=report)
+                items = response.json().get("items", []) if response.status_code == 200 else []
+                observed_scores.append({
+                    "status": response.status_code,
+                    "ids": [item.get("id") for item in items[:3]],
+                    "scores": [item.get("fit_score") for item in items[:3]],
+                })
+                if len(items) != 1 or items[0].get("id") != persisted_scores["opportunity_id"]:
+                    report["restart_score_check"] = {
+                        "expected_opportunity_id": persisted_scores["opportunity_id"],
+                        "observed": observed_scores,
+                    }
+                    persist_report(report)
+                    raise RuntimeError(
+                        f"Profile-specific score identity did not persist across backend restart: {report['restart_score_check']}."
+                    )
+                after_restart.append(items[0].get("fit_score"))
+        if after_restart != [persisted_scores["owner_a"], persisted_scores["owner_b"]]:
+            report["restart_score_check"] = {
+                "expected_scores": [persisted_scores["owner_a"], persisted_scores["owner_b"]],
+                "observed": observed_scores,
+            }
+            persist_report(report)
+            raise RuntimeError(f"Persisted profile-specific scores changed after backend restart: {report['restart_score_check']}.")
         report["restart"] = {"status": "passed", "cold_summary_ms": round(elapsed * 1000, 1), "memory_mib": round(memory_mib(), 1)}
+        report["restart"]["persistent_scores"] = "passed"
         capture_container_diagnostics(report, "before_cleanup")
         report["status"] = "passed"
         report["phase"] = "complete"

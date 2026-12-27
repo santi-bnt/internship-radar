@@ -10,7 +10,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass
 
-from sqlalchemy import and_, case, func, inspect, or_, select, text
+from sqlalchemy import String, and_, case, func, inspect, or_, select, text
 from sqlalchemy.orm import Session
 
 from app.models import (
@@ -147,8 +147,8 @@ def _public_search_statement(db: Session, owner: str, query: str):
     Python applies the canonical accent-insensitive search after projection. On
     PostgreSQL, include every row with non-ASCII searchable text as a fallback,
     so SQL narrowing cannot hide a match such as ``Mexico`` in ``México``.
-    Owner tracking IDs remain included because their private overlay can match
-    fields absent from the shared row.
+    Owner tracking rows remain eligible only when their owner-scoped overlay
+    actually contains the current search term.
     """
     terms = [term for term in _normalize_search(query).split() if term]
     if not terms or db.bind is None:
@@ -159,12 +159,13 @@ def _public_search_statement(db: Session, owner: str, query: str):
             PublicOpportunity.title, PublicOpportunity.company, PublicOpportunity.country,
             PublicOpportunity.location, PublicOpportunity.description,
         )
-        tracked_ids = select(PublicOpportunityTracking.public_opportunity_id).where(
-            PublicOpportunityTracking.owner_user_id == owner
-        )
         predicates = []
         for term in terms:
             escaped = term.replace("%", "\\%").replace("_", "\\_")
+            tracked_ids = select(PublicOpportunityTracking.public_opportunity_id).where(
+                PublicOpportunityTracking.owner_user_id == owner,
+                func.cast(PublicOpportunityTracking.details, String).ilike(f"%{escaped}%", escape="\\"),
+            )
             predicates.append(or_(
                 *(func.lower(column).like(f"%{escaped}%", escape="\\") for column in searchable),
                 PublicOpportunity.id.in_(tracked_ids),
@@ -180,13 +181,14 @@ def _public_search_statement(db: Session, owner: str, query: str):
         PublicOpportunity.location,
         PublicOpportunity.description,
     )
-    tracked_ids = select(PublicOpportunityTracking.public_opportunity_id).where(
-        PublicOpportunityTracking.owner_user_id == owner
-    )
     non_ascii = or_(*(func.octet_length(column) > func.char_length(column) for column in searchable))
     statement = None
     for term in terms:
         escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        tracked_ids = select(PublicOpportunityTracking.public_opportunity_id).where(
+            PublicOpportunityTracking.owner_user_id == owner,
+            func.cast(PublicOpportunityTracking.details, String).ilike(f"%{escaped}%", escape="\\"),
+        )
         match = or_(*(column.ilike(f"%{escaped}%", escape="\\") for column in searchable))
         predicate = or_(match, non_ascii, PublicOpportunity.id.in_(tracked_ids))
         statement = predicate if statement is None else and_(statement, predicate)

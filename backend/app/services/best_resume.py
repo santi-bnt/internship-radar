@@ -309,13 +309,13 @@ def _best_summary(profile: Any, plan: BestResumePlan, projects: list[Any], exper
         breadth = ", ".join(domains) or "software and engineering systems"
         summary = (
             f"{headline} with hands-on project work in {focus}. Selected work spans {breadth} and demonstrates practical implementation "
-            "across complementary technical areas. The portfolio emphasizes documented engineering decisions, system behavior, and "
+            "across complementary technical areas. The portfolio emphasizes engineering decisions, system behavior, and "
             "functional outcomes while keeping each claim grounded in the candidate's project evidence."
         )
     elif experience:
         organizations = ", ".join(item.organization for item in experience[:2])
         summary = (
-            f"{headline} with experience at {organizations}. Applies {focus} to technical responsibilities documented in the candidate profile. "
+            f"{headline} with experience at {organizations}. Applies {focus} to technical responsibilities recorded in the candidate profile. "
             "This general resume presents verified education, selected work evidence, and technical capabilities without tailoring claims "
             "to a particular employer or job description."
         )

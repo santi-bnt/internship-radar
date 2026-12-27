@@ -10,16 +10,21 @@ from urllib.parse import parse_qs, urlsplit
 from fastapi.testclient import TestClient
 import pytest
 import yaml
-from sqlalchemy import delete, select
+from sqlalchemy import create_engine, delete, select
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
 
 from app.core.config import settings
 from app.db.init_db import init_db
-from app.db.session import SessionLocal
+from app.db.session import Base, SessionLocal, get_db
 from app.main import app
-from app.models import AuthorizedAccount, PublicOpportunity
+from app.models import AuthorizedAccount, PublicOpportunity, ResumeProfile
 from app.security import identity
 from app.services.shared_opportunities import _profile_evaluation
+from app.schemas.api import KospieAnalysisRead
+from app.services.kospie import DEFAULT_INTERESTS, DEFAULT_UNIVERSITIES, analyze_kospie_profile
 from scripts import render_memory_soak as soak
+from conftest import security_headers
 
 
 def _payload(token: str) -> dict:
@@ -210,6 +215,144 @@ def test_soak_failure_messages_redact_secrets_and_email_addresses():
     assert "password" not in message
 
 
+def test_synthetic_resume_studio_fixture_has_two_generatable_projects():
+    from app.services.resume_studio import analyze_studio_profile
+
+    _candidate, resume = soak.synthetic_profile(
+        soak.OWNER_A, skills=["Python", "C++", "Robotics", "Control Systems"]
+    )
+    resume.projects_json = soak.synthetic_resume_studio_projects()
+    analysis = analyze_studio_profile(resume, "general")
+    assert analysis["can_generate"] is True
+    assert sum(project["selected"] for project in analysis["projects"]) >= 2
+
+
+def test_synthetic_best_resume_passes_strict_validation_and_pdf_pipeline(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.services.best_resume import (
+        best_resume_profile_snapshot,
+        build_best_resume_job,
+        build_best_resume_plan,
+    )
+    from app.services.resume_generation import generate_resume
+
+    _candidate, resume = soak.synthetic_profile(
+        soak.OWNER_A, skills=["Python", "C++", "Robotics", "Control Systems"]
+    )
+    resume.projects_json = soak.synthetic_resume_studio_projects()
+    profile = SimpleNamespace(**best_resume_profile_snapshot(resume))
+    plan = build_best_resume_plan(profile, soak.OWNER_A)
+    monkeypatch.setattr(
+        "app.services.resume_generation._compile_latex_artifact",
+        lambda _source: (b"%PDF-1.4 synthetic", 1, 90.0),
+    )
+
+    content, _latex, pdf = generate_resume(
+        build_best_resume_job(profile, soak.OWNER_A, plan), profile, 987654
+    )
+
+    assert pdf.startswith(b"%PDF")
+    assert len(content.projects) == 2
+    assert "documented" not in content.summary.lower()
+
+
+def test_scale_reset_drops_only_the_guarded_postgres_schema_with_cascade(monkeypatch):
+    from types import SimpleNamespace
+
+    statements = []
+
+    class FakeConnection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def exec_driver_sql(self, statement):
+            statements.append(statement)
+
+    class FakeEngine:
+        dialect = SimpleNamespace(name="postgresql")
+
+        def begin(self):
+            return FakeConnection()
+
+    monkeypatch.setattr(soak, "engine", FakeEngine())
+    monkeypatch.setattr(soak, "safe_database_guard", lambda: None)
+
+    soak.reset_database_schema()
+
+    assert statements == ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"]
+
+
+def test_synthetic_kospie_profile_satisfies_existing_validation_and_rejects_missing_location():
+    from types import SimpleNamespace
+
+    candidate, resume = soak.synthetic_kospie_profile()
+    config = SimpleNamespace(
+        selected_universities_json=list(DEFAULT_UNIVERSITIES),
+        primary_interests_json=list(DEFAULT_INTERESTS),
+    )
+    result = KospieAnalysisRead.model_validate(analyze_kospie_profile(resume, candidate, config))
+    assert len(result.selected_universities) == 3
+    assert len(result.recommended_skills) >= 8
+    assert len(result.recommended_projects) == 4
+
+    resume.location = ""
+    with pytest.raises(ValueError, match="Resume Profile requires location"):
+        analyze_kospie_profile(resume, candidate, config)
+
+
+def test_kospie_http_endpoint_reports_missing_location_and_accepts_complete_synthetic_profile():
+    owner = settings.primary_user_id
+    candidate, resume = soak.synthetic_kospie_profile()
+    candidate.owner_user_id = owner
+    resume.user_id = owner
+    resume.location = ""
+
+    test_engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(test_engine)
+    with Session(test_engine) as db:
+        db.add_all([candidate, resume])
+        db.commit()
+
+    def override_get_db():
+        with Session(test_engine) as db:
+            db.info["owner_user_id"] = owner
+            yield db
+
+    previous = app.dependency_overrides.get(get_db)
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        with TestClient(app, headers=security_headers()) as client:
+            invalid = client.post("/api/kospie/analyze")
+            assert invalid.status_code == 422
+            assert invalid.json() == {"detail": "Resume Profile requires location."}
+
+            with Session(test_engine) as db:
+                stored = db.scalar(select(ResumeProfile).where(ResumeProfile.user_id == owner))
+                assert stored is not None
+                stored.location = "Guadalajara, Jalisco, Mexico"
+                db.commit()
+
+            valid = client.post("/api/kospie/analyze")
+            assert valid.status_code == 200, valid.text
+            assert len(valid.json()["selected_universities"]) == 3
+            assert len(valid.json()["recommended_skills"]) >= 8
+            assert len(valid.json()["recommended_projects"]) == 4
+    finally:
+        if previous is None:
+            app.dependency_overrides.pop(get_db, None)
+        else:
+            app.dependency_overrides[get_db] = previous
+        test_engine.dispose()
+
+
 def test_soak_timeout_budgets_distinguish_normal_scoring_and_document_requests():
     assert soak.timeout_for("GET", "/api/applications").read == 15
     assert soak.timeout_for("GET", "/api/stats").read == 45
@@ -252,6 +395,34 @@ def test_tracked_request_records_method_route_timeout_and_completion():
         assert "ignored=private" not in report_path.read_text(encoding="utf-8")
 
 
+def test_http_error_report_keeps_sanitized_detail_but_drops_submitted_values():
+    class Response:
+        status_code = 422
+        headers = {"x-request-id": "synthetic-422"}
+
+        @staticmethod
+        def json():
+            return {"detail": [{
+                "loc": ["body", "email"], "msg": f"invalid value {soak.EMAIL_KOSPIE}",
+                "type": "value_error", "input": "private-input-must-not-be-kept",
+            }]}
+
+    class Client:
+        def request(self, *_args, **_kwargs):
+            return Response()
+
+    with TemporaryDirectory(prefix="ir-memory-http-error-") as directory:
+        report = {"report_path": str(Path(directory) / "report.json"), "phase": "kospie", "requests": []}
+        response, _ = soak.request(Client(), "/api/kospie/analyze", {}, method="POST", report=report)
+        assert response.status_code == 422
+        saved = json.loads(Path(report["report_path"]).read_text(encoding="utf-8"))
+        detail = saved["failed_request"]["error_detail"]
+        assert detail == [{"location": "body.email", "message": "invalid value [redacted]", "type": "value_error"}]
+        serialized = json.dumps(saved)
+        assert "private-input-must-not-be-kept" not in serialized
+        assert soak.EMAIL_KOSPIE not in serialized
+
+
 def test_tracked_timeout_persists_failed_endpoint_and_memory(monkeypatch):
     class Client:
         def request(self, *_args, **_kwargs):
@@ -291,9 +462,11 @@ def test_smoke_mode_skips_scale_expansion_and_sustained_soak(monkeypatch):
         status_code = 200
         headers = {"x-request-id": "synthetic-restart"}
 
-        @staticmethod
-        def json():
-            return {"opportunity_catalog": {"total_unique": 1412}}
+        def __init__(self, payload):
+            self.payload = payload
+
+        def json(self):
+            return self.payload
 
     seeded_sizes = []
 
@@ -302,7 +475,21 @@ def test_smoke_mode_skips_scale_expansion_and_sustained_soak(monkeypatch):
         return {"total": size}
 
     def check_scale(size, _expected, report):
-        report["scale"].append({"size": size, "endpoints": {"all_smoke_probes": "passed"}})
+        report["scale"].append({
+            "size": size,
+            "endpoints": {"all_smoke_probes": "passed"},
+            "profile_scores": {"same_opportunity_id": -1, "owner_a": 67, "owner_b": 59},
+            "score_persistence_snapshot": {"opportunity_id": -1, "owner_a": 67, "owner_b": 59},
+        })
+
+    def request_stub(_client, path, headers, **_kwargs):
+        if path == "/health":
+            return Response({"status": "ok"}), 0.01
+        if path == "/api/stats":
+            return Response({"opportunity_catalog": {"total_unique": 1412}}), 0.01
+        owner = _payload(headers["x-user-identity"])["sub"]
+        score = 67 if owner == soak.OWNER_A else 59
+        return Response({"items": [{"id": -1, "fit_score": score}]}), 0.01
 
     monkeypatch.setattr(soak, "seed_database", seed)
     monkeypatch.setattr(soak, "start_backend", lambda _image, report=None: None)
@@ -310,7 +497,7 @@ def test_smoke_mode_skips_scale_expansion_and_sustained_soak(monkeypatch):
     monkeypatch.setattr(soak, "capture_container_diagnostics", lambda *_args: None)
     monkeypatch.setattr(soak, "record_last_measurement", lambda _report: None)
     monkeypatch.setattr(soak, "run", lambda *_args, **_kwargs: "")
-    monkeypatch.setattr(soak, "request", lambda *_args, **_kwargs: (Response(), 0.01))
+    monkeypatch.setattr(soak, "request", request_stub)
     monkeypatch.setattr(soak, "memory_mib", lambda: 110.0)
 
     with TemporaryDirectory(prefix="ir-memory-smoke-") as directory:
@@ -327,6 +514,11 @@ def test_smoke_mode_skips_scale_expansion_and_sustained_soak(monkeypatch):
     assert report["status"] == "passed"
     assert report["smoke"] == {"status": "passed", "size": 1412}
     assert "soak" not in report
+
+
+def test_shared_catalog_database_ids_use_public_api_identity_namespace():
+    assert soak.public_opportunity_api_id(1) == -1
+    assert soak.public_opportunity_api_id(14_122) == -14_122
 
 
 def test_full_benchmark_flow_handles_all_simulated_http_responses(monkeypatch, capsys):
@@ -437,7 +629,9 @@ def test_full_benchmark_flow_handles_all_simulated_http_responses(monkeypatch, c
             }])
         if command[:4] == ["docker", "exec", "--workdir", "/app"]:
             worker_commands.append(command)
-            return json.dumps({"claimed": 2824, "completed": 2824, "retried": 0, "failed": 0})
+            if len(worker_commands) == 1:
+                return json.dumps({"claimed": 2824, "completed": 2824, "retried": 0, "failed": 0})
+            return json.dumps({"claimed": 0, "completed": 0, "retried": 0, "failed": 0})
         return ""
     monkeypatch.setattr(soak, "run", fake_run)
 
@@ -452,14 +646,17 @@ def test_full_benchmark_flow_handles_all_simulated_http_responses(monkeypatch, c
         report = json.loads(report_path.read_text(encoding="utf-8"))
 
     assert report["status"] == "passed"
-    assert len(worker_commands) == 1
+    assert len(worker_commands) == 2
     assert worker_commands[0][5:8] == ["python", "-m", "scripts.process_public_opportunity_evaluations"]
     assert report["scale"][0]["persistent_evaluation_batch"]["completed"] == 2824
+    assert report["scale"][0]["unchanged_evaluation_batch"]["completed"] == 0
     profile_scores = report["scale"][0]["profile_scores"]
     assert profile_scores["same_opportunity_id"] == -1
     assert profile_scores["owner_a"] == 67 and profile_scores["owner_b"] == 59
+    assert report["scale"][0]["score_persistence_snapshot"]["opportunity_id"] == -1
     assert report["soak"]["cycles"] == 2
     assert report["restart"]["status"] == "passed"
+    assert report["restart"]["persistent_scores"] == "passed"
     assert ("GET", "/api/opportunities/page") in simulated_client.routes
     assert ("POST", "/api/kospie/analyze") in simulated_client.routes
     assert ("GET", "/api/generated-resumes/10/pdf") in simulated_client.routes
