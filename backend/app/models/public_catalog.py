@@ -108,3 +108,27 @@ class PublicOpportunityEvaluationJob(Base):
     last_error_code: Mapped[str | None] = mapped_column(String(80), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
+
+
+class PublicOpportunityRevalidationJob(Base):
+    """Shared, durable verification checkpoint for each public catalog row."""
+    __tablename__ = "public_opportunity_revalidation_jobs"
+    __table_args__ = (
+        UniqueConstraint("public_opportunity_id", name="uq_public_revalidation_opportunity"),
+        CheckConstraint("status IN ('queued', 'processing', 'failed')", name="ck_public_revalidation_job_status"),
+        CheckConstraint("attempts >= 0", name="ck_public_revalidation_job_attempts_nonnegative"),
+        Index("ix_public_revalidation_job_ready", "status", "available_at", "lease_until"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    public_opportunity_id: Mapped[int] = mapped_column(
+        ForeignKey("public_opportunities.id", ondelete="CASCADE"), nullable=False
+    )
+    opportunity_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="queued")
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error_code: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)

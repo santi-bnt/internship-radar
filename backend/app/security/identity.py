@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.core.config import settings
+from app.core.service_identity import is_automation_service_user
 
 
 AUDIENCE = "internship-radar-api"
@@ -64,9 +65,9 @@ def is_authorized_email(email: Any) -> bool:
 def resolve_primary_user(email: Any) -> str | None:
     independent_user_id = INDEPENDENT_CANDIDATE_IDS.get(normalize_email(email))
     if independent_user_id:
-        return independent_user_id
+        return None if is_automation_service_user(independent_user_id) else independent_user_id
     primary_user_id = settings.primary_user_id.strip()
-    return primary_user_id if primary_user_id and is_authorized_email(email) else None
+    return primary_user_id if primary_user_id and not is_automation_service_user(primary_user_id) and is_authorized_email(email) else None
 
 
 def _decode_payload(encoded: str) -> dict[str, Any]:

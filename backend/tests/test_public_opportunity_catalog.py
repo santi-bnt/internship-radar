@@ -1,11 +1,12 @@
 from datetime import date, datetime, timedelta, timezone
+import asyncio
 import importlib.util
 import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import Column, Integer, MetaData, Table, create_engine, event, func, inspect, select
+from sqlalchemy import Column, DateTime, Integer, MetaData, String, Table, create_engine, event, func, inspect, select, text
 from sqlalchemy.orm import Session
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
@@ -13,17 +14,20 @@ from alembic.operations import Operations
 from app.db.session import Base
 from app.models import (
     Application, CompanySource, Job, PublicOpportunity, PublicOpportunityEvaluation,
-    PublicOpportunityEvaluationJob, PublicOpportunityTracking, ResumeProfile, UserProfile,
+    PublicOpportunityEvaluationJob, PublicOpportunityRevalidationJob,
+    PublicOpportunityTracking, ResumeProfile, UserProfile,
 )
 from app.schemas.opportunities import OpportunityInput
 from app.services import shared_opportunities
 from app.services import opportunity_dashboard as dashboard
 from app.services.public_opportunity_evaluations import (
     ALGORITHM_VERSION,
+    enqueue_all_owners,
     enqueue_owner_evaluations,
     next_valid_until,
     profile_version,
     process_evaluation_batch,
+    profile_ready_for_evaluation,
 )
 from app.services.public_opportunity_catalog import (
     PUBLIC_FIELDS,
@@ -32,8 +36,10 @@ from app.services.public_opportunity_catalog import (
     public_payload,
     validate_public_catalog_schema,
 )
+from app.services import public_opportunity_revalidation as revalidation
 from app.services.automation_identity import ensure_automation_identity
 from app.core.config import settings
+from app.core.service_identity import AUTOMATION_SERVICE_USER_ID
 
 
 @pytest.fixture
@@ -42,6 +48,27 @@ def engine():
     Base.metadata.create_all(result)
     yield result
     result.dispose()
+
+
+def _ready_profile(owner: str, *, skills: list[str] | None = None) -> UserProfile:
+    return UserProfile(
+        owner_user_id=owner, full_name="Synthetic Candidate", degree="Engineering",
+        university="Synthetic University", graduation_year=2028, gpa=3.5,
+        nationality="Mexico", skills=skills or ["Python"],
+    )
+
+
+def test_profile_readiness_rejects_placeholder_education_and_empty_json_evidence():
+    incomplete = UserProfile(
+        owner_user_id="profile-placeholder", full_name="Synthetic", degree="Unknown",
+        university="Not applicable", graduation_year=2028, gpa=0,
+        nationality="Synthetic", skills=["Unknown"], projects="[]",
+    )
+    resume = ResumeProfile(
+        user_id="profile-placeholder", skills_json="[]", projects_json="[]",
+        experience_json="[]", coursework_json="[]", certifications_json="[]",
+    )
+    assert not profile_ready_for_evaluation(incomplete, resume)
 
 
 def test_export_is_allowlisted_and_never_serializes_private_relationships(engine):
@@ -409,7 +436,7 @@ def test_shared_catalog_is_projected_into_existing_opportunities_with_owner_isol
         db.add(UserProfile(
             owner_user_id="candidate-b", full_name="Candidate B", degree="Engineering",
             university="Example", graduation_year=2028, nationality="Other", gpa=3.0,
-            skills=[], work_authorized_countries=[],
+            skills=["Research"], work_authorized_countries=[],
         ))
         db.commit()
         first = shared_opportunities.set_favorite(db, "candidate-a", row, True)
@@ -425,7 +452,9 @@ def test_shared_catalog_is_projected_into_existing_opportunities_with_owner_isol
             required_documents=[], deadline=None, deadline_at=None, deadline_notes="", supporting_urls=[],
         )
         second = shared_opportunities.update_assessment(db, "candidate-a", row, assessment)
-        assert second["profile_evaluation"]["calculation_status"] == "queued"
+        assert second["profile_evaluation"]["calculation_status"] == "pending"
+        enqueue_owner_evaluations(db, "candidate-a")
+        enqueue_owner_evaluations(db, "candidate-b")
         shared_opportunities.list_for_owner(db, "candidate-b", [])
         db.commit()
         result = process_evaluation_batch(db, batch_size=10)
@@ -529,7 +558,7 @@ def test_unified_dashboard_uses_sql_aggregates_and_durable_queue_without_scoring
         first = shared_opportunities.summary_for_owner(db, "performance-user")
         db.commit()
         second = shared_opportunities.summary_for_owner(db, "performance-user")
-        assert db.scalar(select(func.count(PublicOpportunityEvaluationJob.id))) == 1412
+        assert db.scalar(select(func.count(PublicOpportunityEvaluationJob.id))) == 0
         assert db.scalar(select(func.count(PublicOpportunityEvaluation.id))) == 0
     engine.dispose()
 
@@ -544,7 +573,7 @@ def test_unified_dashboard_uses_sql_aggregates_and_durable_queue_without_scoring
     assert second["total_unique"] == first["total_unique"]
     assert first["recommendations_status"] == second["recommendations_status"] == "calculating"
     assert first["evaluation_queue"] == {
-        "ready": 0, "pending": 1412, "queued": 1412, "processing": 0, "failed": 0,
+        "ready": 0, "pending": 1412, "queued": 0, "processing": 0, "failed": 0,
     }
 
 
@@ -561,7 +590,7 @@ def test_persistent_worker_replaces_the_invalid_private_job_url_query(engine, mo
         "reasons": [], "matched_skills": [], "missing_required_skills": [],
     })
     with Session(engine) as db:
-        db.add(row)
+        db.add_all([row, _ready_profile(owner)])
         db.commit()
         enqueue_owner_evaluations(db, owner)
         db.commit()
@@ -577,6 +606,7 @@ def test_large_catalog_queues_without_request_scoring_or_ram_cache(size, engine,
     owner = f"persistent-regression-{size}"
     monkeypatch.setattr(shared_opportunities, "_profile_evaluation", lambda *_args: (_ for _ in ()).throw(AssertionError("HTTP projection scored synchronously")))
     with Session(engine) as db:
+        db.add(_ready_profile(owner))
         db.add_all(PublicOpportunity(
             source_key="Synthetic persistent regression", external_key=f"{size}-{index}",
             company=f"Company {index % 50}", title=f"Opportunity {index}",
@@ -589,10 +619,13 @@ def test_large_catalog_queues_without_request_scoring_or_ram_cache(size, engine,
         first = shared_opportunities.page_for_owner(db, owner, filters={"country": "Mexico"}, page_size=24)
         db.commit()
         second = shared_opportunities.page_for_owner(db, owner, filters={"country": "Mexico"}, page_size=24)
+        queued = enqueue_owner_evaluations(db, owner, limit=500)
+        db.commit()
         assert first["total"] == second["total"] == size
         assert len(first["items"]) == len(second["items"]) == 24
         assert all(item["fit_score"] is None for item in first["items"])
-        assert db.scalar(select(func.count(PublicOpportunityEvaluationJob.id)).where(PublicOpportunityEvaluationJob.owner_user_id == owner)) == size
+        assert queued["queued"] == min(size, 500)
+        assert db.scalar(select(func.count(PublicOpportunityEvaluationJob.id)).where(PublicOpportunityEvaluationJob.owner_user_id == owner)) == min(size, 500)
         assert db.scalar(select(func.count(PublicOpportunityEvaluation.id)).where(PublicOpportunityEvaluation.owner_user_id == owner)) == 0
 
 
@@ -926,7 +959,7 @@ def test_priority_queue_uses_eligibility_and_reasons_not_score_alone(engine):
                 }, evaluated_at=datetime.now(timezone.utc), valid_until=datetime.now(timezone.utc) + timedelta(days=1),
             ))
         db.commit()
-        result = shared_opportunities.page_for_owner(db, owner, sort="Priority", page_size=5, enqueue=False)
+        result = shared_opportunities.page_for_owner(db, owner, sort="Priority", page_size=5)
 
     assert result["items"][0]["program"] == "Eligible target"
     assert "Eligibility confirmed" in result["items"][0]["priority_reasons"]
@@ -992,8 +1025,8 @@ def test_priority_queue_excludes_confirmed_blockers_and_gates_pending_scores(eng
         ))
         db.commit()
 
-        priority = shared_opportunities.page_for_owner(db, owner, sort="Priority", page_size=20, enqueue=False)
-        table = shared_opportunities.page_for_owner(db, owner, sort="Best Match", page_size=20, enqueue=False)
+        priority = shared_opportunities.page_for_owner(db, owner, sort="Priority", page_size=20)
+        table = shared_opportunities.page_for_owner(db, owner, sort="Best Match", page_size=20)
 
     priority_names = [item["program"] for item in priority["items"]]
     assert priority_names[0] == "Personally prioritized pending score"
@@ -1008,7 +1041,7 @@ def test_priority_queue_excludes_confirmed_blockers_and_gates_pending_scores(eng
     numeric_scores = [score for score in table_scores if score is not None]
     assert numeric_scores == sorted(numeric_scores, reverse=True)
     assert table_scores[-2:] == [None, None]
-    assert all(item["profile_evaluation"]["calculation_status"] == "queued" for item in table["items"] if item["fit_score"] is None)
+    assert all(item["profile_evaluation"]["calculation_status"] == "pending" for item in table["items"] if item["fit_score"] is None)
     by_name = {item["program"]: item for item in table["items"]}
     assert by_name["Closed posting"]["current_publication_status"] == "Closed"
     assert by_name["Unknown eligibility scored"]["profile_evaluation"]["eligibility_status"] == "UNKNOWN"
@@ -1075,6 +1108,7 @@ def test_durable_jobs_coalesce_and_recover_expired_leases(engine, monkeypatch):
         "reasons": [], "matched_skills": [], "missing_required_skills": [],
     })
     with Session(engine) as db:
+        db.add(_ready_profile(owner))
         row = PublicOpportunity(
             source_key="lease", external_key="1", company="Example", title="Intern", description="Public",
             location="Mexico", country="Mexico", category="job", official_url="https://example.org/lease",
@@ -1097,6 +1131,28 @@ def test_durable_jobs_coalesce_and_recover_expired_leases(engine, monkeypatch):
         assert evaluation is not None and evaluation.score == 50
 
 
+def test_bounded_owner_enqueue_rotates_across_users_without_starving_late_owners(engine):
+    owners = ["rotation-owner-a", "rotation-owner-b", "rotation-owner-c"]
+    with Session(engine) as db:
+        db.add_all(_ready_profile(owner) for owner in owners)
+        db.add(PublicOpportunity(
+            source_key="rotation", external_key="one", company="Example", title="Intern",
+            description="Public role", location="Mexico", country="Mexico", category="job",
+            official_url="https://example.org/rotation/one", status="unknown", evidence_source="",
+            evidence_url="https://example.org/rotation/one", payload_hash="9" * 64,
+        ))
+        db.commit()
+        first_slot = datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc)
+        first = enqueue_all_owners(db, max_jobs=2, now=first_slot)
+        db.commit()
+        second = enqueue_all_owners(db, max_jobs=2, now=first_slot + timedelta(hours=6))
+        db.commit()
+        queued_owners = set(db.scalars(select(PublicOpportunityEvaluationJob.owner_user_id)))
+
+    assert first["owners"] == second["owners"] == 2
+    assert len(queued_owners) == 3
+
+
 def test_new_opportunity_is_incremental_and_unchanged_data_is_not_rescored(engine, monkeypatch):
     owner = "incremental-public-opportunity-owner"
     calls = []
@@ -1116,6 +1172,7 @@ def test_new_opportunity_is_incremental_and_unchanged_data_is_not_rescored(engin
         )
 
     with Session(engine) as db:
+        db.add(_ready_profile(owner))
         first = posting("one", "1" * 64)
         db.add(first)
         db.commit()
@@ -1145,6 +1202,9 @@ def test_profile_version_hash_covers_resume_skill_and_project_evidence(engine):
     )
     resume = ResumeProfile(user_id="hash-owner", skills_json=["Python"], projects_json=[])
     first = profile_version(profile, resume)
+    profile.projects = [{"name": "Profile project"}]
+    assert first != profile_version(profile, resume)
+    profile.projects = []
     resume.projects_json = [{"name": "Robotics project", "technologies": ["Robotics"]}]
     second = profile_version(profile, resume)
     assert first != second
@@ -1212,21 +1272,149 @@ def test_revision_43_migration_creates_owner_scoped_tables_and_constraints():
     engine.dispose()
 
 
+def test_revision_44_migration_backfills_public_only_revalidation_queue():
+    migration_path = Path(__file__).parents[1] / "alembic" / "versions" / "20261227_44_public_revalidation_queue.py"
+    spec = importlib.util.spec_from_file_location("public_revalidation_migration", migration_path)
+    migration = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(migration)
+    engine = create_engine("sqlite://")
+    metadata = MetaData()
+    public = Table(
+        "public_opportunities", metadata,
+        Column("id", Integer, primary_key=True),
+        Column("payload_hash", String(64), nullable=False),
+        Column("status", String(40), nullable=False),
+        Column("evidence_checked_at", DateTime(timezone=True)),
+    )
+    metadata.create_all(engine)
+    old_check = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    with engine.begin() as connection:
+        connection.execute(public.insert(), [
+            {"id": 1, "payload_hash": "a" * 64, "status": "open", "evidence_checked_at": old_check},
+            {"id": 2, "payload_hash": "b" * 64, "status": "closed", "evidence_checked_at": old_check},
+            {"id": 3, "payload_hash": "c" * 64, "status": "unknown", "evidence_checked_at": None},
+        ])
+        with Operations.context(MigrationContext.configure(connection)):
+            migration.upgrade()
+    inspector = inspect(engine)
+    assert inspector.has_table("public_opportunity_revalidation_jobs")
+    assert {tuple(item["column_names"]) for item in inspector.get_unique_constraints("public_opportunity_revalidation_jobs")} == {
+        ("public_opportunity_id",),
+    }
+    with engine.connect() as connection:
+        rows = connection.execute(text(
+            "SELECT public_opportunity_id, available_at FROM public_opportunity_revalidation_jobs "
+            "ORDER BY public_opportunity_id"
+        )).all()
+    assert len(rows) == 3
+    by_id = {row.public_opportunity_id: row.available_at for row in rows}
+    current = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    assert by_id[1] < current
+    assert by_id[2] > current
+    engine.dispose()
+
+
+def test_public_revalidation_queue_is_idempotent_recovers_lease_and_keeps_unknown_unknown(engine, monkeypatch):
+    now = datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc)
+    row = PublicOpportunity(
+        source_key="revalidation-test", external_key="r-1", company="Synthetic Company",
+        title="Firmware Intern", description="Public firmware role", location="Austin, US",
+        country="United States", category="job", official_url="https://example.org/jobs/r-1",
+        status="unknown", evidence_source="", evidence_url="https://example.org/jobs/r-1",
+        payload_hash="d" * 64,
+    )
+    with Session(engine) as db:
+        db.add(row)
+        db.commit()
+        first = revalidation.enqueue_public_revalidations(db, limit=10, now=now)
+        db.commit()
+        second = revalidation.enqueue_public_revalidations(db, limit=10, now=now)
+        db.commit()
+        assert first["new_rows"] == 1 and second["new_rows"] == 0
+        job = db.scalar(select(PublicOpportunityRevalidationJob).where(
+            PublicOpportunityRevalidationJob.public_opportunity_id == row.id,
+        ))
+        assert job is not None and job.status == "queued"
+        job.status = "processing"
+        job.lease_until = now - timedelta(minutes=1)
+        db.commit()
+
+        async def uncertain(*_args, **_kwargs):
+            from app.services.verification import VerificationResult
+
+            return VerificationResult(
+                "unknown", "partially_verified", "access_restricted",
+                "synthetic restriction", row.official_url, now,
+            )
+
+        monkeypatch.setattr(revalidation, "verify_official_application", uncertain)
+        result = asyncio.run(revalidation.process_public_revalidation_batch(db, batch_size=1, now=now))
+        db.refresh(row)
+        db.refresh(job)
+        assert result == {"claimed": 1, "verified_open": 0, "verified_terminal": 0, "unknown": 1, "failed": 0}
+        assert row.status == "unknown" and row.evidence_checked_at is None
+        assert job.status == "queued"
+        assert job.available_at.replace(tzinfo=timezone.utc) == now + revalidation.UNKNOWN_RETRY_AFTER
+
+        row.payload_hash = "e" * 64
+        db.commit()
+        changed = revalidation.enqueue_public_revalidations(db, limit=10, now=now)
+        db.commit()
+        db.refresh(job)
+        assert changed["changed_rows"] == 1
+        assert job.status == "queued" and job.opportunity_version == row.payload_hash
+
+
+def test_public_revalidation_uses_bounded_network_concurrency(engine, monkeypatch):
+    active = peak = 0
+    now = datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc)
+    with Session(engine) as db:
+        rows = [PublicOpportunity(
+            source_key="parallel-revalidation", external_key=str(index), company="Synthetic Company",
+            title=f"Role {index}", description="Public role", location="Canada", country="Canada",
+            category="job", official_url=f"https://example.org/parallel/{index}", status="unknown",
+            evidence_source="", evidence_url=f"https://example.org/parallel/{index}",
+            payload_hash=f"{index + 10:064x}",
+        ) for index in range(7)]
+        db.add_all(rows)
+        db.commit()
+        assert revalidation.enqueue_public_revalidations(db, limit=10, now=now)["new_rows"] == 7
+        db.commit()
+
+        async def uncertain(*args, **kwargs):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0.01)
+            active -= 1
+            from app.services.verification import VerificationResult
+
+            return VerificationResult("unknown", "partially_verified", "access_restricted", "fixture", args[0], now)
+
+        monkeypatch.setattr(revalidation, "verify_official_application", uncertain)
+        result = asyncio.run(revalidation.process_public_revalidation_batch(db, batch_size=7, now=now))
+
+    assert result["claimed"] == result["unknown"] == 7
+    assert 1 < peak <= 5
+
+
 def test_automation_identity_bootstrap_is_neutral_scoped_and_idempotent(engine, monkeypatch):
-    monkeypatch.setattr(settings, "automation_user_id", "automation-service")
+    monkeypatch.setattr(settings, "automation_user_id", AUTOMATION_SERVICE_USER_ID)
     monkeypatch.setattr(settings, "primary_user_id", "personal-owner")
     with Session(engine) as db:
         first = ensure_automation_identity(db)
         second = ensure_automation_identity(db)
         assert first["profile_created"] == 1
         assert second["profile_created"] == 0
-        profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == "automation-service"))
+        profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == AUTOMATION_SERVICE_USER_ID))
         assert profile is not None
         assert profile.full_name == "Internship Radar Automation"
+        assert profile.onboarding_status == "SERVICE_ACCOUNT"
         assert profile.notification_email == ""
         assert profile.skills == [] and profile.projects == []
         sources = list(db.scalars(select(CompanySource)))
         assert sources
-        assert all(source.owner_user_id == "automation-service" for source in sources)
+        assert all(source.owner_user_id == AUTOMATION_SERVICE_USER_ID for source in sources)
         assert all(source.geography_scope == "MX_US_CANADA" for source in sources)
         assert all(not source.notes for source in sources)

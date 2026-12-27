@@ -8,7 +8,8 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from app.core.config import settings
-from app.db.session import SessionLocal
+from app.core.service_identity import AUTOMATION_SERVICE_USER_ID
+from app.db.session import Base, SessionLocal, engine
 from app.db.url import normalize_database_url
 from app.main import app
 from app.models import SearchRun
@@ -52,7 +53,7 @@ def test_only_one_search_can_be_created_at_a_time():
 
 
 def test_managed_execution_records_results(monkeypatch):
-    async def fake_refresh(db, source_types=None, source_ids=None):
+    async def fake_refresh(db, source_types=None, source_ids=None, owner_user_id=None, **_kwargs):
         return {
             "sources_checked": 3,
             "jobs_fetched": 7,
@@ -81,7 +82,7 @@ def test_managed_execution_records_results(monkeypatch):
 def test_high_priority_search_still_uses_every_enabled_source(monkeypatch):
     captured = {}
 
-    async def fake_refresh(db, source_types=None, source_ids=None):
+    async def fake_refresh(db, source_types=None, source_ids=None, owner_user_id=None, **_kwargs):
         captured["source_types"] = source_types
         captured["source_ids"] = source_ids
         return {
@@ -146,16 +147,17 @@ def test_managed_search_uses_dedicated_automation_user(monkeypatch):
             db.commit()
 
     monkeypatch.setattr("app.services.search_runs.verify_migrated_database_for_automation", lambda: True)
-    monkeypatch.setattr(settings, "automation_user_id", "automation-service")
+    monkeypatch.setattr(settings, "automation_user_id", AUTOMATION_SERVICE_USER_ID)
     monkeypatch.setattr("app.services.search_runs.execute_search_run", fake_execute)
     with SessionLocal() as db:
+        Base.metadata.create_all(engine)
         db.query(SearchRun).delete()
         db.commit()
 
     result = asyncio.run(run_managed_search("high_priority", "cron"))
 
     assert result is not None
-    assert captured["owner_user_id"] == "automation-service"
+    assert captured["owner_user_id"] == AUTOMATION_SERVICE_USER_ID
 
 
 def test_stats_uses_last_completed_search_run():

@@ -3,6 +3,8 @@ from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.core.service_identity import AUTOMATION_SERVICE_USER_ID
+
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 
@@ -108,7 +110,10 @@ class Settings(BaseSettings):
 
     @property
     def effective_automation_user_id(self) -> str:
-        return self.automation_user_id.strip()
+        configured = self.automation_user_id.strip()
+        if configured and configured != AUTOMATION_SERVICE_USER_ID:
+            raise RuntimeError("AUTOMATION_USER_ID is reserved in code; remove the conflicting override")
+        return AUTOMATION_SERVICE_USER_ID
 
     model_config = SettingsConfigDict(
         env_file=(BACKEND_DIR.parent / ".env", BACKEND_DIR / ".env"),

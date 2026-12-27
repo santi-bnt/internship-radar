@@ -20,6 +20,7 @@ LEGACY_REVISION = "20261112_40"
 PUBLIC_CATALOG_TABLES = {
     "public_opportunities", "public_opportunity_tracking",
     "public_opportunity_evaluations", "public_opportunity_evaluation_jobs",
+    "public_opportunity_revalidation_jobs",
 }
 KNOWN_OPTIONAL_INDEX = ("jobs", "ix_jobs_application_url_status", ("application_url_status",))
 

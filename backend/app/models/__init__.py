@@ -3,6 +3,7 @@ from app.models.public_catalog import (
     PublicOpportunity,
     PublicOpportunityEvaluation,
     PublicOpportunityEvaluationJob,
+    PublicOpportunityRevalidationJob,
     PublicOpportunityTracking,
 )
 from app.models.entities import (
@@ -39,6 +40,7 @@ __all__ = [
     "PublicOpportunityTracking",
     "PublicOpportunityEvaluation",
     "PublicOpportunityEvaluationJob",
+    "PublicOpportunityRevalidationJob",
     "AIDecisionLog",
     "AIUserSettings",
     "CompanyTalentProfile",

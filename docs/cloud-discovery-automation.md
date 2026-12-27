@@ -1,52 +1,47 @@
-﻿# Cloud discovery and public catalog automation
+# Cloud discovery and multiuser automation
 
-## Flow in this branch
+## Intended flow
 
-The existing GitHub Actions workflow is the periodic runner. It does not require a Render process or a developer computer to remain awake.
+GitHub Actions runs the shared discovery cycle once, exports only allowlisted public opportunity fields, upserts the shared catalog, queues public revalidation work, and processes durable personalized evaluations for eligible human profiles. Dashboard and Opportunities read the shared catalog and each signed-in user's stored evaluation. The workflow does not depend on Render being awake or on a local computer.
 
-1. `high_priority` runs every six hours; `general` and `verification` each run daily. Those event definitions remain behind a closed release gate.
-2. Actions checks the PostgreSQL catalog plus tracking and persistent-evaluation schema at Alembic revision `20261226_43`. It never calls `init_db()` or Alembic.
-3. Discovery provisions/uses only the dedicated `AUTOMATION_USER_ID` account. `refresh_all_sources()` now scopes its profile, sources, targets, existing-job dedupe, and complete-board absence checks to that owner. Search execution has an advisory lock and rejects overlapping runs.
-4. The existing source adapters normalize and verify listings. Due-source checkpoints, retry/backoff, cadence and the configured source batch limit remain persisted in PostgreSQL. Source failures do not prove a listing closed; unconfirmed status remains unknown.
-5. Automation export uses an explicit public-field allowlist. It deduplicates normalized official URLs across source boards. New automated Industry listings are accepted only in Mexico, the United States or Canada; Research only in the United States or Canada. Unknown country and unsupported categories are excluded from new shared imports. Guadalajara ZMG uses the city list; the state name Jalisco alone does not imply ZMG.
-6. The importer reuses an existing catalog identity for a normalized cross-source URL. It keeps the existing row ID and owner tracking relations, and the newer-evidence guard still prevents stale input from replacing later verification.
-7. After import/sync, the same Actions run enqueues stale/missing `public-score-v3` evaluations and processes at most five 100-row batches. The queue is owner-scoped, versioned by profile/opportunity/algorithm and uses PostgreSQL leases, bounded retries and `SKIP LOCKED`. A later run can resume pending or expired-lease work. Unchanged evaluations are not recalculated.
-8. Dashboard and Opportunities read the shared public projection and personalized persisted evaluations. Favorites, notes, applications, resumes and profiles remain in existing user-owned tables.
+1. `high_priority` is scheduled every six hours. `general` and the combined legacy/public `verification` task are scheduled daily. All three remain behind the release gate described below.
+2. Before public work, Actions requires PostgreSQL at Alembic revision `20261227_44`, the catalog, owner tracking, persistent evaluation and public revalidation schemas, and the required table privileges. It does not run `init_db()` or Alembic.
+3. Discovery uses a reserved service identity, `service:internship-radar:public-discovery:v1`. It is not selected from a human account, cannot authenticate interactively, cannot own a resume/application profile, and is excluded from personal scoring. An incompatible old `AUTOMATION_USER_ID` override fails closed. `PRIMARY_USER_ID` is not read by the public automation job. Legacy manual jobs retain their separate primary-owner requirements.
+4. Discovery provisions source definitions idempotently and runs the existing adapters once per cycle. Existing source cursors, cadence, bounded batches, and retry state remain in PostgreSQL. Normalization, geography, stable identity, and the public-field allowlist are applied before catalog upsert.
+5. Reimport keeps stable public IDs and owner-scoped tracking. A stale JSON copy cannot replace more recent official evidence. `UNKNOWN` stays unknown without conclusive evidence.
+6. Revision `20261227_44` creates a public-only durable revalidation queue and backfills one checkpoint for every current public opportunity. New or changed catalog rows are queued by version. Leased work is recoverable after an interrupted runner; inconclusive checks retain historical evidence timestamps but set current publication state to `unknown`.
+7. Evaluation jobs are separate and owner-scoped. Actions discovers active account/profile/resume owners on each run, skips the service identity and profiles without substantive education plus capability evidence, and fairly allocates a 500-job enqueue budget across eligible users. Every result is versioned by profile, opportunity and `public-score-v3`; stale rows are recalculated incrementally. PostgreSQL `SKIP LOCKED`, unique constraints, leases and bounded retries prevent duplicate claims and allow recovery.
+8. HTTP Dashboard and Opportunities requests only read the current persisted projection. They do not enqueue or score the whole catalog. Favorites, notes, applications, preferences, resumes and generated documents remain user-owned; public opportunity data remains shared.
 
-The standalone evaluation workflow remains manual-only and uses the same Actions concurrency group. Both internal Render schedulers stay false.
+New users are discovered from the existing `AuthorizedAccount`, `UserProfile`, and `ResumeProfile` records during the next Actions evaluation run. Account authorization/provisioning remains the existing application responsibility; the workflow does not grant access or invent profile data. An incomplete profile is shown as pending and gets no score until sufficient evidence is saved.
 
-## Schedule gate and resource ceiling
+## Migration 44
 
-The workflow has six scheduled slots per day and a ten-minute job timeout, for a theoretical maximum of 60 standard runner minutes/day (about 1,860 minutes in a 31-day month), before PR checks and retries. Each discovery run caps source processing at the existing configured source batch. Each scoring run caps processing at 500 evaluations. Review actual GitHub and Neon usage before activating a schedule.
+Revision `20261227_44` depends on `20261226_43`. It adds `public_opportunity_revalidation_jobs` with a unique opportunity key, a public-catalog foreign key, constrained status/attempt fields, a ready-work index, and durable availability/lease/error timestamps. Its data backfill reads only `public_opportunities` and creates public verification checkpoints; it does not update profiles, resumes, private jobs, favorites, notes, applications, or prior catalog rows. Downgrade drops only the new queue table and index. Production migration remains a separate manually confirmed operation and has not been run by this branch.
 
-The schedule condition requires both repository Actions variables:
+## GitHub configuration and schedule gate
+
+For public automation, the only required Actions secret is the existing `DATABASE_URL` for the approved Neon database. Do not add `AUTOMATION_USER_ID` or `PRIMARY_USER_ID` to the public job. The reserved service ID is resolved in code. The older legacy manual job still references its own `PRIMARY_USER_ID` and mail secrets; they are unrelated to shared discovery, catalog sync, public verification, and persistent scoring.
+
+Scheduled execution requires both repository Actions variables:
 
 - `ENABLE_PUBLIC_AUTOMATION=true`
-- `PUBLIC_AUTOMATION_VALIDATED=catalog-43-scoring-live-verified`
+- `PUBLIC_AUTOMATION_VALIDATED=catalog-44-multiuser-automation-ready`
 
-The second value intentionally differs from the prior revision-42 sentinel. The variables were not changed by this work. Schedule entries remain inert until the operator completes the production activation checks and sets both values.
+This branch does not set or inspect those variables. The validation sentinel is new and must only be set after the production sequence below has been completed and separately authorized. Both Render variables `SCHEDULER_ENABLED=false` and `SEARCH_SCHEDULER_ENABLED=false` remain required so Render does not duplicate the cloud runner. The public workflow uses one non-cancelling concurrency group for all runs.
 
-## Required Actions secrets
+The current workflow has six schedule slots/day and a 10-minute cap each, so scheduled work has a theoretical upper bound of 60 runner-minutes/day (1,860 in a 31-day month) before PR checks/retries. That is a timeout ceiling, not measured usage. Per run, evaluation enqueue is capped at 500 and worker processing at 5 × 100. Public verification is capped at 500 enqueue candidates and 3 × 20 checks per daily run; the migration backfill's 1,412 existing catalog rows therefore needs about 24 successful daily verification runs at that fixed cap, minus rows that have not reached their next-check time. This is intentionally bounded; it is not a same-day verification promise. Review real runner duration and Neon compute/storage/transfer before opening the gate.
 
-The existing workflow references:
+## Production activation checklist (not performed by this branch)
 
-- `DATABASE_URL`: the already approved Neon PostgreSQL connection string.
-- `AUTOMATION_USER_ID`: a dedicated neutral automation identity.
-- `PRIMARY_USER_ID`: the established personal owner ID used only as a deny-list and must differ from `AUTOMATION_USER_ID`.
+1. Review and merge the PR and let the existing Render/Vercel deploys finish under their normal controls.
+2. Run the Neon migration workflow in `preflight` mode targeting `20261227_44`. Require exact predecessor `20261226_43`, complete revision-43 structures, no existing partial queue table, expected DDL permission, and a recoverable Neon restore point. Stop on any mismatch.
+3. After separate migration authorization, run migration mode with both `confirm_apply=yes` and `backup_confirmed=yes`; then run the read-only preflight again. The migration is additive; do not stamp or skip revisions.
+4. Verify the Actions role can select/insert/update the catalog, private tracking, evaluation and revalidation tables. Keep the Render schedulers false.
+5. Manually dispatch `catalog_sync` with `confirm_write=yes` only if catalog synchronization is explicitly authorized. For the first discovery cycle, separately dispatch `high_priority` and then `general`, both with confirmation. For verification, dispatch `revalidate_public`; process only the bounded checkpoint batch. These jobs share concurrency and require the `DATABASE_URL` secret.
+6. Confirm catalog unique count and geography, service identity marker, no human/service identity collision, per-user evaluation queue counts, a new public opportunity, one current score per eligible profile, and personal-row isolation. Confirm unknown publication states remain unknown.
+7. Only after those checks, set both Actions variables above. Observe one schedule cycle and review work counters, duration, retries, queue age, Neon usage, and any Actions limit before retaining the gate. To stop automation, unset `ENABLE_PUBLIC_AUTOMATION` or set it to `false`; leave both Render scheduler flags false.
 
-Secret values are not logged. No values were inspected or changed here. Legacy email secrets are not needed for public tasks. Keep `SCHEDULER_ENABLED=false` and `SEARCH_SCHEDULER_ENABLED=false` in Render.
+## Validation status
 
-## Safe activation sequence (separate authorization required)
-
-1. Review and merge the PR, then let the normal code deployment finish separately.
-2. Confirm the deployed backend commit and the Neon branch/revision using read-only checks; require revision `20261226_43`, all five catalog/tracking/evaluation tables, expected constraints, and SELECT/INSERT/UPDATE privileges for the Actions role.
-3. Confirm a recoverable Neon backup/restore point and verify that `AUTOMATION_USER_ID` differs from `PRIMARY_USER_ID`.
-4. Run the manual `catalog_sync` or a bounded discovery task with `confirm_write=yes`, then confirm catalog counts, owner isolation, evaluation queue progress, and the public Opportunities/Dashboard response.
-5. Only after those checks, set the two Actions variables above. Do not turn on either Render scheduler.
-6. Observe a scheduled cycle and its source/evaluation counters, then review GitHub minutes and Neon compute/storage/transfer.
-
-This branch has not written to Neon, started a production workflow, changed Actions secrets/variables, enabled schedules, or deployed Render/Vercel.
-
-## Local and CI proof
-
-`test_discovery_automation_scope.py` checks automation-owner isolation and exact Guadalajara ZMG classification. `test_public_opportunity_catalog.py` checks URL normalization, cross-source identity reuse and the geography/category matrix. `test_cloud_automation_postgres.py` runs against isolated PostgreSQL and exercises revision-43 preflight, import, two independent persistent evaluations, authenticated Dashboard/Opportunities endpoints and favorite isolation. GitHub Actions runs the PostgreSQL integration job plus the existing 512 MiB PR smoke workflow. No production data is needed by either job.
+Unit tests and isolated PostgreSQL CI cover the service identity, migration chain, durable public verification, multiuser scoring, API isolation, and retry recovery. A passing smoke/soak is reported only when the corresponding isolated GitHub Actions run completes; no local SQLite test is evidence for PostgreSQL capacity. This branch has not written to Neon, changed Actions secrets/variables, activated schedules, migrated production, or deployed services.

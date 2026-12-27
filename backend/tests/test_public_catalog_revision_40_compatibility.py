@@ -116,7 +116,7 @@ def _personal_snapshot(engine, ids: tuple[int, int, int]) -> dict[str, tuple]:
 
 
 @pytest.mark.parametrize("initial_revision", ["20261101_32", "20261112_40"])
-def test_revision_40_path_reaches_43_without_changing_existing_rows(isolated_postgres, initial_revision):
+def test_revision_40_path_reaches_44_without_changing_existing_rows(isolated_postgres, initial_revision):
     engine = isolated_postgres
     _make_revision_schema(engine, initial_revision)
     ids = _insert_personal_fixture(engine)
@@ -135,17 +135,18 @@ def test_revision_40_path_reaches_43_without_changing_existing_rows(isolated_pos
     config.set_main_option("script_location", str(ROOT / "alembic"))
     with engine.connect() as connection:
         config.attributes["connection"] = connection
-        command.upgrade(config, "20261226_43")
+        command.upgrade(config, "20261227_44")
 
     assert _personal_snapshot(engine, ids) == before
     with engine.connect() as connection:
         version = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-        assert version == "20261226_43"
+        assert version == "20261227_44"
         inspector = inspect(connection)
         assert inspector.has_table("public_opportunities")
         assert inspector.has_table("public_opportunity_tracking")
         assert inspector.has_table("public_opportunity_evaluations")
         assert inspector.has_table("public_opportunity_evaluation_jobs")
+        assert inspector.has_table("public_opportunity_revalidation_jobs")
         assert inspector.get_indexes("public_opportunities")
         tracking_uniques = {
             constraint["name"] for constraint in inspector.get_unique_constraints("public_opportunity_tracking")
