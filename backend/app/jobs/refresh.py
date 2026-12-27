@@ -507,15 +507,27 @@ async def refresh_all_sources(
     injected_jobs: dict[int, list[Any]] | None = None,
     send_notifications: bool = True,
     allow_outside_profile_locations: bool = False,
+    owner_user_id: str | None = None,
 ) -> dict[str, Any]:
-    profile = db.scalar(select(UserProfile).limit(1))
+    # Discovery must stay inside the identity selected by its caller. Scheduled
+    # GitHub Actions sets this to the dedicated automation account; request
+    # handlers set it to the authenticated owner. Falling back to an arbitrary
+    # first profile can publish zero results or persist discoveries under the
+    # wrong account.
+    scope_owner = owner_user_id or db.info.get("owner_user_id") or settings.effective_primary_user_id
+    if not scope_owner:
+        raise RuntimeError("Discovery requires an explicit owner scope")
+    db.info["owner_user_id"] = scope_owner
+    profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == scope_owner))
     if profile is None:
-        raise RuntimeError("Profile must be seeded before refreshing jobs")
+        raise RuntimeError("The scoped profile must be provisioned before refreshing jobs")
 
-    sources = list(db.scalars(select(CompanySource).where(
+    source_query = select(CompanySource).where(
+        CompanySource.owner_user_id == scope_owner,
         CompanySource.id.in_(list(injected_jobs)) if injected_jobs is not None else CompanySource.enabled.is_(True),
         CompanySource.reference_only.is_(False),
-    )))
+    )
+    sources = list(db.scalars(source_query))
     registry_order = {
         "OFFICIAL_COMPANY": 6, "OFFICIAL_ATS": 5, "COMMUNITY_REPO": 3,
         "AGGREGATOR": 2, "JOB_BOARD": 1, "UNIVERSITY_BOARD": 1, "OTHER": 0,
@@ -530,7 +542,10 @@ async def refresh_all_sources(
         sources = [s for s in sources if not any(_aware(getattr(s, field, None)) and _aware(getattr(s, field, None)) > now for field in ("backoff_until", "rate_limited_until"))]
         if db.info.get("respect_discovery_cadence"):
             sources = [s for s in sources if source_is_due(s, now)]
-    targets = list(db.scalars(select(TargetCompany).where(TargetCompany.enabled.is_(True))))
+    targets = list(db.scalars(select(TargetCompany).where(
+        TargetCompany.owner_user_id == scope_owner,
+        TargetCompany.enabled.is_(True),
+    )))
     sources = select_sources_for_criteria(sources, criteria, targets)
     # Every entry point, including the manual trigger, has a bounded source
     # budget.  Remaining due records keep their checkpoint and run later.
@@ -543,7 +558,7 @@ async def refresh_all_sources(
         for name in (target.company_name, *(target.aliases or []))
         if name
     ]
-    existing = list(db.scalars(select(Job)))
+    existing = list(db.scalars(select(Job).where(Job.owner_user_id == scope_owner)))
     summary: dict[str, Any] = {
         "sources_checked": 0,
         "jobs_fetched": 0,
@@ -600,7 +615,7 @@ async def refresh_all_sources(
                 "source_type": source.source_type,
             }))
             adapter = create_adapter(source, search_criteria=criteria)
-            collection_owner = profile.owner_user_id
+            collection_owner = scope_owner
             # Do not hold a SQLite read transaction across network requests.
             db.commit()
             normalized_jobs = injected_jobs[source.id] if injected_jobs is not None else await collect_with_retry(adapter)
@@ -755,7 +770,10 @@ async def refresh_all_sources(
                     summary["priority_alerts"] += 1
 
             source_jobs = (
-                list(db.scalars(select(Job).where(Job.source_url == source.source_url)))
+                list(db.scalars(select(Job).where(
+                    Job.owner_user_id == scope_owner,
+                    Job.source_url == source.source_url,
+                )))
                 if (criteria is None or getattr(adapter, "all_external_ids", None) is not None) and injected_jobs is None and getattr(adapter, "complete_snapshot", False)
                 else []
             )

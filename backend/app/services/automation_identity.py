@@ -98,7 +98,7 @@ def ensure_automation_identity(db: Session) -> dict[str, int]:
             created_sources += 1
         source.discovery_group = source_group(source)
         source.source_domain = source_domain(source)
-        source.geography_scope = "US_CANADA"
+        source.geography_scope = "MX_US_CANADA"
 
         target = db.scalar(select(TargetCompany).where(
             TargetCompany.owner_user_id == owner_id,

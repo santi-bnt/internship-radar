@@ -73,7 +73,7 @@ def test_public_catalog_automation_schedule_is_gated_and_migration_is_manual():
     assert 'cron: "17 */6 * * *"' in workflow
     assert 'cron: "31 3 * * *"' in workflow
     assert 'cron: "47 9 * * *"' in workflow
-    assert "vars.PUBLIC_AUTOMATION_VALIDATED == 'catalog-42-live-verified'" in workflow
+    assert "vars.PUBLIC_AUTOMATION_VALIDATED == 'catalog-43-scoring-live-verified'" in workflow
     assert "vars.ENABLE_PUBLIC_AUTOMATION == 'true'" in workflow
     assert 'default: "no"' in workflow
     assert "inputs.confirm_write == 'yes'" in workflow
@@ -127,7 +127,7 @@ def test_catalog_sync_manual_dispatch_does_not_enable_scheduled_or_legacy_jobs()
     assert "catalog_sync" in json.loads(automate_allowlist.group(1))
     assert "catalog_sync" not in json.loads(legacy_allowlist.group(1))
     assert "github.event_name == 'schedule'" in automate.group("body")
-    assert "vars.PUBLIC_AUTOMATION_VALIDATED == 'catalog-42-live-verified'" in automate.group("body")
+    assert "vars.PUBLIC_AUTOMATION_VALIDATED == 'catalog-43-scoring-live-verified'" in automate.group("body")
     assert "vars.ENABLE_PUBLIC_AUTOMATION == 'true'" in automate.group("body")
     schedule_mapping = automate.group("body").split(
         'case "${{ github.event.schedule }}"', maxsplit=1
@@ -144,6 +144,22 @@ def test_catalog_sync_manual_dispatch_does_not_enable_scheduled_or_legacy_jobs()
     assert "steps.selected.outputs.task == 'verification'" in automate.group("body")
     assert "if: steps.selected.outputs.task != 'catalog_sync'" in automate.group("body")
     assert "if: inputs.task == 'catalog_sync'" not in legacy.group("body")
+    assert "process_public_opportunity_evaluations.py --batch-size 100 --max-batches 5" in automate.group("body")
+    assert "cancel-in-progress: false" in workflow
+
+
+def test_scheduled_discovery_uses_scoped_managed_search_without_database_initialization():
+    search_runs = (ROOT / "backend/app/services/search_runs.py").read_text(encoding="utf-8-sig")
+    refresh = (ROOT / "backend/app/jobs/refresh.py").read_text(encoding="utf-8-sig")
+    workflow = (ROOT / ".github/workflows/scheduled-searches.yml").read_text(encoding="utf-8-sig")
+    assert 'run_managed_search("general", "cron")' in (ROOT / "backend/app/jobs/search_general.py").read_text(encoding="utf-8-sig")
+    assert 'run_managed_search("high_priority", "cron")' in (ROOT / "backend/app/jobs/search_high_priority.py").read_text(encoding="utf-8-sig")
+    assert "verify_migrated_database_for_automation()" in search_runs
+    assert "owner_user_id=run.owner_user_id" in search_runs
+    assert "CompanySource.owner_user_id == scope_owner" in refresh
+    assert "UserProfile).where(UserProfile.owner_user_id == scope_owner" in refresh
+    assert "init_db()" not in workflow
+    assert "alembic upgrade" not in workflow
 
 
 def test_memory_soak_workflow_runs_pr_smoke_and_keeps_manual_full_mode_isolated():

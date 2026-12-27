@@ -231,7 +231,12 @@ async def run_discovery_group(group: str, trigger: str = "scheduler") -> dict[st
     async with _GLOBAL_SEMAPHORE:
         with SessionLocal() as db:
             db.info["owner_user_id"] = service_owner
-            summary = await refresh_all_sources(db, source_ids=source_ids, send_notifications=False)
+            summary = await refresh_all_sources(
+                db,
+                source_ids=source_ids,
+                send_notifications=False,
+                owner_user_id=service_owner,
+            )
     return {"group": group, "queued": len(source_ids), **summary}
 
 

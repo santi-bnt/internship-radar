@@ -11,12 +11,23 @@ on:
       - "backend/tests/test_public_catalog_*.py"
       - "backend/tests/test_public_opportunity_catalog.py"
       - "backend/tests/test_priority_geography_postgres.py"
+      - "backend/tests/test_cloud_automation_postgres.py"
+      - "backend/tests/test_discovery_automation_scope.py"
       - "backend/app/services/shared_opportunities.py"
+      - "backend/app/services/public_opportunity_catalog.py"
+      - "backend/app/services/search_criteria.py"
+      - "backend/app/jobs/refresh.py"
+      - "backend/app/db/production_guard.py"
+      - "backend/app/services/automation_identity.py"
+      - "backend/app/services/search_runs.py"
+      - "backend/app/services/discovery_orchestration.py"
       - "backend/app/opportunities_api.py"
       - "backend/app/schemas/api.py"
       - "frontend/**"
       - "docs/opportunity-surface-consistency.md"
       - ".github/workflows/database-migrations.yml"
+      - ".github/workflows/scheduled-searches.yml"
+      - ".github/workflows/public-opportunity-evaluations.yml"
       - ".github/workflows/public-catalog-migration-tests.yml"
 
 permissions:
@@ -55,6 +66,11 @@ jobs:
         env:
           TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/internship_radar_priority_test
         run: python -m pytest -q -p no:cacheprovider tests/test_priority_geography_postgres.py
+      - name: Verify imported catalog, durable scoring and user isolation on isolated PostgreSQL
+        working-directory: backend
+        env:
+          TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/internship_radar_priority_test
+        run: python -m pytest -q -p no:cacheprovider tests/test_cloud_automation_postgres.py
 
   postgres-migration-tests:
     runs-on: ubuntu-latest
@@ -92,6 +108,7 @@ jobs:
           tests/test_public_catalog_workflow_guards.py
           tests/test_public_catalog_migration_preflight.py
           tests/test_public_catalog_revision_40_compatibility.py
+          tests/test_discovery_automation_scope.py
       - name: Test shared opportunity projection on isolated PostgreSQL
         working-directory: backend
         env:

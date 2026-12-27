@@ -227,11 +227,12 @@ async def execute_search_run(run_id: int) -> None:
                 summary = (
                     await refresh_all_sources(
                         db,
+                        owner_user_id=run.owner_user_id,
                         criteria=criteria,
                         progress_callback=report_progress,
                     )
                     if criteria is not None
-                    else await refresh_all_sources(db)
+                    else await refresh_all_sources(db, owner_user_id=run.owner_user_id)
                 )
 
             run = db.get(SearchRun, run_id)

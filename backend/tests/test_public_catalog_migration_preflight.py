@@ -2,6 +2,7 @@ import pytest
 from sqlalchemy import create_engine
 
 from scripts import check_public_catalog_migration
+from app.db import production_guard
 from app.db.production_guard import require_production_catalog_database
 
 
@@ -20,3 +21,56 @@ def test_production_automation_guard_refuses_sqlite_even_if_present(monkeypatch)
     with pytest.raises(RuntimeError, match="requires Neon/PostgreSQL"):
         require_production_catalog_database(local_engine)
     local_engine.dispose()
+
+
+def test_production_automation_guard_requires_revision_43_and_persistent_scoring_schema(monkeypatch):
+    import app.services.public_opportunity_catalog as catalog
+    import app.services.shared_opportunities as shared
+
+    required_tables = {
+        "alembic_version", "public_opportunities", "public_opportunity_tracking",
+        "public_opportunity_evaluations", "public_opportunity_evaluation_jobs",
+    }
+    revision = "20261226_43"
+
+    class Result:
+        def scalars(self):
+            return self
+
+        def all(self):
+            return [revision]
+
+    class Connection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, _statement):
+            return Result()
+
+    class Engine:
+        dialect = type("Dialect", (), {"name": "postgresql"})()
+
+        def connect(self):
+            return Connection()
+
+    monkeypatch.setattr(
+        production_guard,
+        "inspect",
+        lambda _engine: type("Inspector", (), {"get_table_names": lambda _self: list(required_tables)})(),
+    )
+    monkeypatch.setattr(catalog, "validate_public_catalog_schema", lambda _engine: None)
+    monkeypatch.setattr(shared, "validate_tracking_schema", lambda _engine: None)
+    monkeypatch.setattr(shared, "validate_evaluation_schema", lambda _engine: None)
+
+    require_production_catalog_database(Engine())
+    revision = "20261223_42"
+    with pytest.raises(RuntimeError, match="requires Alembic revision 20261226_43"):
+        require_production_catalog_database(Engine())
+
+    revision = "20261226_43"
+    required_tables.remove("public_opportunity_evaluation_jobs")
+    with pytest.raises(RuntimeError, match="persistent evaluation schema are incomplete"):
+        require_production_catalog_database(Engine())
