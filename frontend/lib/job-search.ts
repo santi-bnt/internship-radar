@@ -282,5 +282,17 @@ export function buildResultsQuery(
 }
 
 export function buildPriorityResultsQuery(filters: CurrentResultFilters): string {
-  return `${buildResultsQuery(null, filters, 10)}&priority=true&include_ineligible=true`;
+  const params = new URLSearchParams({
+    page: "1",
+    page_size: "10",
+    sort: filters.ratingOrder === "lowest" ? "Lowest Match" : "Best Match",
+  });
+  if (filters.q.trim()) params.set("q", filters.q.trim());
+  if (filters.minScore) params.set("min_score", filters.minScore);
+  if (filters.recommendation) params.set("recommendation", filters.recommendation);
+  if (filters.remoteType) params.set("remote_type", filters.remoteType);
+  if (filters.eligibility) params.set("profile_eligibility", filters.eligibility);
+  if (filters.date !== "Any date") params.set("date", filters.date);
+  if (filters.targetGroup) params.set("target_group", filters.targetGroup);
+  return `/api/opportunities/page?${params.toString()}`;
 }

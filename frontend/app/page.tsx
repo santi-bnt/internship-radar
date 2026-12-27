@@ -40,6 +40,7 @@ import {
   dashboardOwnerId,
   InFlightRequestKeys,
   isJobPageResponse,
+  isOpportunityPageResponse,
   isStatsResponse,
 } from "@/lib/dashboard-contract";
 import { readRouteData, writeRouteData } from "@/lib/route-data-cache";
@@ -48,8 +49,8 @@ import type {
   SearchRun,
   Stats,
   Profile,
-  OpportunitySummaryItem,
 } from "@/lib/types";
+import type { Opportunity } from "@/lib/opportunities";
 
 type StartupState = "starting" | "retrying" | "ready" | "error";
 
@@ -73,16 +74,20 @@ const emptyStats: Stats = {
   opportunity_catalog: {
     total_unique: 0, private_unique: 0, shared_unique: 0, by_country: {}, by_category: {},
     guadalajara_zmg: 0, public_verified_open: 0, public_unknown_status_or_evidence: 0,
-    favorites: 0, recommendations_status: "calculating", best_matches: [], recent: [],
+    favorites: 0, recommendations_status: "calculating",
+    evaluation_queue: { ready: 0, pending: 0, queued: 0, processing: 0, failed: 0 },
+    best_matches: [], recent: [],
   },
 };
 
 const emptyJobs = (pageSize: number): JobPage => ({ items: [], total: 0, page: 1, page_size: pageSize });
+type OpportunityPage = { items: Opportunity[]; total: number; page: number; page_size: number };
+const emptyOpportunityPage = (pageSize: number): OpportunityPage => ({ items: [], total: 0, page: 1, page_size: pageSize });
 
 type DashboardData = {
   stats: Stats;
   jobs: JobPage;
-  priorityJobs: JobPage;
+  priorityJobs: OpportunityPage;
   activeSearchRun: SearchRun | null;
 };
 
@@ -96,7 +101,7 @@ class DashboardContractError extends Error {
 export default function DashboardPage() {
   const [stats, setStats] = useState<Stats>(emptyStats);
   const [jobs, setJobs] = useState<JobPage>(emptyJobs(50));
-  const [priorityJobs, setPriorityJobs] = useState<JobPage>(emptyJobs(6));
+  const [priorityJobs, setPriorityJobs] = useState<OpportunityPage>(emptyOpportunityPage(10));
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState("");
   const [activeSearchRunId, setActiveSearchRunId] = useState<number | null | undefined>(undefined);
@@ -181,7 +186,7 @@ export default function DashboardPage() {
     const cached = cacheCandidate
       && isStatsResponse(cacheCandidate.stats)
       && isJobPageResponse(cacheCandidate.jobs)
-      && isJobPageResponse(cacheCandidate.priorityJobs)
+      && isOpportunityPageResponse(cacheCandidate.priorityJobs)
       ? cacheCandidate
       : null;
     if (initialLoad) setStartupAttempts((attempts) => attempts + 1);
@@ -193,7 +198,7 @@ export default function DashboardPage() {
       setHasValidDashboardData(true);
     } else {
       // Never show the previous query's priority cards under a new filter.
-      setPriorityJobs(emptyJobs(10));
+      setPriorityJobs(emptyOpportunityPage(10));
     }
     setLoading(!cached);
     try {
@@ -207,12 +212,12 @@ export default function DashboardPage() {
       // by four simultaneous sessions whenever the screen refreshes.
       const statsData = await api<Stats>(statsPath);
       const jobsData = await api<JobPage>(jobsPath);
-      const priorityData = await api<JobPage>(priorityPath);
+      const priorityData = await api<OpportunityPage>(priorityPath);
       const runData = activeSearchRunId
         ? await api<SearchRun>(`/api/search-runs/${activeSearchRunId}`)
         : null;
       if (requestId !== latestLoad.current) return;
-      if (!isStatsResponse(statsData) || !isJobPageResponse(jobsData) || !isJobPageResponse(priorityData)) {
+      if (!isStatsResponse(statsData) || !isJobPageResponse(jobsData) || !isOpportunityPageResponse(priorityData)) {
         throw new DashboardContractError();
       }
       setStats(statsData);
@@ -253,7 +258,7 @@ export default function DashboardPage() {
       }
       if (!cached) {
         setJobs(emptyJobs(50));
-        setPriorityJobs(emptyJobs(6));
+        setPriorityJobs(emptyOpportunityPage(10));
         setHasValidDashboardData(false);
       }
       setMessage(errorStatus === 401
@@ -315,7 +320,7 @@ export default function DashboardPage() {
   ];
   const catalog = hasValidDashboardData ? stats.opportunity_catalog : null;
   const catalogNumber = (value: number | undefined) => loading || !hasValidDashboardData ? "—" : (value ?? 0).toLocaleString();
-  const summaryLink = (item: OpportunitySummaryItem) => item.id < 0 ? `/opportunities/${item.id}` : `/jobs/${item.id}`;
+  const summaryLink = (item: { id: number }) => `/opportunities/${item.id}`;
 
   return (
     <>
@@ -384,31 +389,38 @@ export default function DashboardPage() {
           <div><strong>{catalogNumber(stats.applications)}</strong><span>Your applications</span></div>
         </div>
         <div className="catalog-highlights">
-          <div><h3>Best profile matches</h3>{catalog?.recommendations_status === "calculating" && <p className="muted" role="status">Refreshing personalized matches across shared opportunities…</p>}{catalog?.best_matches.length ? catalog.best_matches.map((item) => <Link key={`${item.id}:${item.official_url}`} href={summaryLink(item)}><strong>{item.program}</strong><span>{item.organization} · {item.country} · {item.fit_score === null ? "Review profile" : `${item.fit_score}/100`} · {item.eligibility_status}</span></Link>) : !hasValidDashboardData ? <p className="muted">Opportunity summary unavailable; the API response needs attention.</p> : catalog?.recommendations_status === "calculating" ? null : <p className="muted">No opportunities are available yet.</p>}</div>
+          <div><h3>Best profile matches</h3><p className="muted">Top six from the same filtered, deduplicated results as the Priority queue.</p>{priorityJobs.items.slice(0, 6).map((item) => <Link key={item.id} href={`/opportunities/${item.id}`}><strong>{item.program}</strong><span>{item.organization} · {item.country} · {item.fit_score === null ? "Evaluation pending" : `${item.fit_score}/100`} · {item.profile_evaluation?.eligibility_status || "UNKNOWN"}</span></Link>)}{!priorityJobs.items.length && (loading ? <p className="muted" role="status">Loading current profile matches…</p> : <p className="muted">No opportunities match the current filters.</p>)}</div>
           <div><h3>Recently added</h3>{catalog?.recent.length ? catalog.recent.map((item) => <Link key={`${item.id}:${item.official_url}`} href={summaryLink(item)}><strong>{item.program}</strong><span>{item.organization} · {item.country} · {item.status}</span></Link>) : <p className="muted">{hasValidDashboardData ? "No recent opportunities." : "Waiting for a valid dashboard response."}</p>}</div>
         </div>
-        <p className="muted">Unknown posting status is shown as pending and is excluded from verified open counts.</p>
+        <p className="muted">Unknown or older than 30 days evidence is shown as pending and excluded from verified open counts. Evaluations: {catalog?.evaluation_queue.ready ?? 0} ready, {catalog?.evaluation_queue.queued ?? 0} queued, {catalog?.evaluation_queue.processing ?? 0} processing, {catalog?.evaluation_queue.failed ?? 0} failed.</p>
       </section>
 
       <CurrentResultsFilters value={resultFilters} onChange={setResultFilters} />
 
-      {priorityJobs.items.length > 0 && (
-        <section className="content-section priority-section">
-          <div className="section-heading">
-            <div><h2><Siren size={17} /> Important opportunities</h2><p>High-priority and personally pinned roles across your account. Eligibility warnings remain visible.</p><Link href="/jobs?company=Google&include_ineligible=true">All Google internships</Link></div>
-            <span className="priority-summary">{stats.urgent ? `${stats.urgent} urgent` : "Recently verified"}</span>
-          </div>
-          <JobTable jobs={priorityJobs.items} returnTo={dashboardResultsPath(activeSearchRunId ?? null, resultFilters)} />
-        </section>
-      )}
+      <section className="content-section priority-section" aria-labelledby="priority-queue-title">
+        <div className="section-heading">
+          <div><h2 id="priority-queue-title"><Siren size={17} /> Priority queue</h2><p>Top results from the shared catalog and your deduplicated saved opportunities, ranked with the current profile evaluation.</p></div>
+          <span className="priority-summary">{priorityJobs.total.toLocaleString()} matching</span>
+        </div>
+        {priorityJobs.items.length ? <div className="opportunity-grid">
+          {priorityJobs.items.map((item) => <article className="card opportunity-card" key={item.id}>
+            <div className="opportunity-card-top"><span className="opportunity-badge">{item.country || "Unknown"}</span><strong className="opportunity-score">{item.fit_score === null ? "Evaluation pending" : <>{item.fit_score}<small>/100 fit</small></>}</strong></div>
+            <h3><Link href={`/opportunities/${item.id}`}>{item.program}</Link></h3>
+            <p className="opportunity-org">{item.organization}{item.location ? ` · ${item.location}` : ""}</p>
+            <p className="opportunity-caption">{item.program_type} · {item.status}</p>
+            <p className="opportunity-caption">Eligibility: {item.profile_evaluation?.eligibility_status || "UNKNOWN"} · {item.profile_evaluation?.recommendation || "Review profile"}</p>
+            <Link className="button secondary" href={`/opportunities/${item.id}`}>View opportunity</Link>
+          </article>)}
+        </div> : <p className="muted">{loading ? "Loading ranked opportunities…" : "No opportunities match the current filters."}</p>}
+      </section>
 
       <section className="content-section">
         <div className="section-heading">
           <div>
-            <h2>{activeSearchRun ? "Results for this search" : "Priority queue"}</h2>
-            <p>{activeSearchRun ? "Only jobs connected to this SearchRun are shown." : "Ranked by fit, eligibility, level, logistics, and freshness."}</p>
+            <h2>{activeSearchRun ? "Results for this search" : "Saved job pipeline"}</h2>
+            <p>{activeSearchRun ? "Only private jobs connected to this source scan are shown." : "Private saved jobs and source-scan lifecycle. Shared catalog recommendations appear in the Priority queue above."}</p>
           </div>
-          <Link href={activeSearchRunId ? `/jobs?search=${activeSearchRunId}` : "/jobs"} className="text-link">View all jobs <BriefcaseBusiness size={16} /></Link>
+          <Link href={activeSearchRunId ? `/jobs?search=${activeSearchRunId}` : "/jobs"} className="text-link">View saved jobs <BriefcaseBusiness size={16} /></Link>
         </div>
         <div className="filter-row current-company-filters" aria-label="Quick company filters">
           <span>Current results:</span>

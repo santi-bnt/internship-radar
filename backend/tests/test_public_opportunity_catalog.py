@@ -17,9 +17,12 @@ from app.models import (
 )
 from app.schemas.opportunities import OpportunityInput
 from app.services import shared_opportunities
+from app.services import opportunity_dashboard as dashboard
 from app.services.public_opportunity_evaluations import (
+    ALGORITHM_VERSION,
     enqueue_owner_evaluations,
     next_valid_until,
+    profile_version,
     process_evaluation_batch,
 )
 from app.services.public_opportunity_catalog import (
@@ -416,6 +419,9 @@ def test_unified_dashboard_uses_sql_aggregates_and_durable_queue_without_scoring
     assert first["by_category"]["Research"] + first["by_category"]["Industry"] == 1412
     assert second["total_unique"] == first["total_unique"]
     assert first["recommendations_status"] == second["recommendations_status"] == "calculating"
+    assert first["evaluation_queue"] == {
+        "ready": 0, "pending": 1412, "queued": 1412, "processing": 0, "failed": 0,
+    }
 
 
 def test_persistent_worker_replaces_the_invalid_private_job_url_query(engine, monkeypatch):
@@ -555,7 +561,173 @@ def test_dashboard_recommendations_match_opportunities_ranking_from_persisted_ev
         db.commit()
         assert summary["recommendations_status"] == "ready"
         assert [item["id"] for item in summary["best_matches"]] == [item["id"] for item in page["items"]]
+        assert [item["fit_score"] for item in summary["best_matches"]] == [item["fit_score"] for item in page["items"]]
+        assert summary["evaluation_queue"]["ready"] == 2
         assert summary["total_unique"] == page["total"] == 2
+
+
+def test_materialized_public_duplicate_uses_same_current_score_in_dashboard_and_queue(engine):
+    owner = "shared-score-owner"
+    profile = UserProfile(
+        owner_user_id=owner, full_name="Synthetic Candidate", degree="Engineering",
+        university="Synthetic University", graduation_year=2028, gpa=3.7,
+        nationality="Mexico", skills=["Python"],
+    )
+    public = PublicOpportunity(
+        source_key="shared-score", external_key="1", company="Example", title="Robotics intern",
+        description="Python role", location="Guadalajara, Mexico", country="Mexico", category="job",
+        official_url="https://example.org/shared-score?utm_source=catalog", status="unknown",
+        evidence_source="", evidence_url="", payload_hash="c" * 64,
+    )
+    with Session(engine) as db:
+        db.add_all([profile, public])
+        db.flush()
+        job, _ = dashboard.save(db, owner, OpportunityInput(
+            program="Robotics intern", organization="Example", country="Mexico", city="Guadalajara",
+            official_url="https://example.org/shared-score", description="Private saved snapshot",
+        ))
+        job.analysis.effective_score = 99
+        db.add(PublicOpportunityEvaluation(
+            owner_user_id=owner, public_opportunity_id=public.id,
+            profile_version=profile_version(profile, None), opportunity_version=public.payload_hash,
+            algorithm_version=ALGORITHM_VERSION, score=73, eligibility_status="UNKNOWN",
+            recommendation="Review", result={
+                "score": 73, "eligibility_status": "UNKNOWN", "recommendation": "Review",
+                "reasons": ["Persisted current profile evaluation"], "matched_skills": ["Python"],
+                "missing_required_skills": [],
+            }, evaluated_at=datetime.now(timezone.utc), valid_until=datetime.now(timezone.utc) + timedelta(days=1),
+        ))
+        db.commit()
+        private = dashboard.list_opportunities(db, owner)
+        page = shared_opportunities.page_for_owner(db, owner, existing_jobs=private, page_size=10)
+        summary = shared_opportunities.summary_for_owner(db, owner, existing_jobs=private)
+        db.commit()
+
+    assert page["total"] == 1
+    assert len(page["items"]) == 1
+    assert page["items"][0]["fit_score"] == 73
+    assert page["items"][0]["profile_evaluation"]["recommendation"] == "Review"
+    assert [(item["id"], item["fit_score"]) for item in summary["best_matches"]] == [
+        (page["items"][0]["id"], 73),
+    ]
+
+
+def test_scoring_algorithm_version_change_requeues_persisted_results(engine):
+    owner = "algorithm-version-owner"
+    profile = UserProfile(
+        owner_user_id=owner, full_name="Synthetic", degree="Engineering",
+        university="Example University", graduation_year=2028, gpa=3.6,
+        nationality="Mexico", skills=["Python"],
+    )
+    row = PublicOpportunity(
+        source_key="algorithm-version", external_key="1", company="Example", title="Python intern",
+        description="Python role", location="Mexico", country="Mexico", category="job",
+        official_url="https://example.org/algorithm-version", status="unknown", evidence_source="",
+        evidence_url="", payload_hash="2" * 64,
+    )
+    with Session(engine) as db:
+        db.add_all([profile, row])
+        db.flush()
+        db.add(PublicOpportunityEvaluation(
+            owner_user_id=owner, public_opportunity_id=row.id,
+            profile_version=profile_version(profile, None), opportunity_version=row.payload_hash,
+            algorithm_version="public-score-v2", score=96, eligibility_status="ELIGIBLE",
+            recommendation="Apply Today", result={"score": 96},
+            evaluated_at=datetime.now(timezone.utc), valid_until=None,
+        ))
+        db.commit()
+        queued = enqueue_owner_evaluations(db, owner)
+        db.commit()
+        job = db.scalar(select(PublicOpportunityEvaluationJob).where(
+            PublicOpportunityEvaluationJob.owner_user_id == owner,
+            PublicOpportunityEvaluationJob.public_opportunity_id == row.id,
+        ))
+
+    assert queued["queued"] == 1
+    assert job is not None
+    assert job.status == "queued"
+    assert job.algorithm_version == ALGORITHM_VERSION
+    assert job.algorithm_version != "public-score-v2"
+
+
+def test_stale_open_evidence_is_projected_as_pending_not_verified(engine):
+    owner = "stale-evidence-owner"
+    old = datetime.now(timezone.utc) - timedelta(days=120)
+    with Session(engine) as db:
+        db.add(PublicOpportunity(
+            source_key="stale-evidence", external_key="1", company="Example", title="Old open role",
+            description="Public role", location="Mexico", country="Mexico", category="job",
+            official_url="https://example.org/stale-open", status="open",
+            evidence_source="Official careers page", evidence_url="https://example.org/stale-open",
+            evidence_checked_at=old, payload_hash="d" * 64,
+        ))
+        db.commit()
+        page = shared_opportunities.page_for_owner(db, owner, page_size=10)
+        summary = shared_opportunities.summary_for_owner(db, owner)
+
+    assert page["items"][0]["status"] == "Unknown"
+    assert summary["public_verified_open"] == 0
+    assert summary["public_unknown_status_or_evidence"] == 1
+
+
+def test_accented_mexico_and_jalisco_locations_share_geographic_normalization(engine):
+    with Session(engine) as db:
+        db.add_all([
+            PublicOpportunity(
+                source_key="accent-location", external_key="country", company="Example", title="Guadalajara role",
+                description="Role", location="Guadalajara, Jalisco", country="México", category="job",
+                official_url="https://example.org/accent/country", status="unknown", evidence_source="",
+                evidence_url="", payload_hash="e" * 64,
+            ),
+            PublicOpportunity(
+                source_key="accent-location", external_key="unknown", company="Example", title="Tlaquepaque role",
+                description="Role", location="Tlaquepaque, Jalisco", country="Unknown", category="research",
+                official_url="https://example.org/accent/unknown", status="unknown", evidence_source="",
+                evidence_url="", payload_hash="f" * 64,
+            ),
+        ])
+        db.commit()
+        mexico = shared_opportunities.page_for_owner(db, "accent-location-owner", filters={"country": "Mexico"}, page_size=10)
+        summary = shared_opportunities.summary_for_owner(db, "accent-location-owner")
+
+    assert mexico["total"] == 2
+    assert summary["by_country"]["Mexico"] == 2
+    assert summary["guadalajara_zmg"] == 2
+
+
+def test_priority_projection_applies_score_recommendation_remote_and_company_filters(engine):
+    owner = "priority-filter-owner"
+    profile = UserProfile(
+        owner_user_id=owner, full_name="Synthetic", degree="Engineering", university="Example",
+        graduation_year=2028, gpa=3.5, nationality="Mexico", skills=["Python"],
+    )
+    row = PublicOpportunity(
+        source_key="priority-filter", external_key="1", company="NVIDIA", title="Remote robotics intern",
+        description="Python role", location="Remote from Mexico", country="United States", category="job",
+        official_url="https://example.org/priority-filter", status="unknown", evidence_source="",
+        evidence_url="", payload_hash="1" * 64,
+    )
+    with Session(engine) as db:
+        db.add_all([profile, row])
+        db.flush()
+        db.add(PublicOpportunityEvaluation(
+            owner_user_id=owner, public_opportunity_id=row.id,
+            profile_version=profile_version(profile, None), opportunity_version=row.payload_hash,
+            algorithm_version=ALGORITHM_VERSION, score=82, eligibility_status="ELIGIBLE",
+            recommendation="Apply Today", result={
+                "score": 82, "eligibility_status": "ELIGIBLE", "recommendation": "Apply Today",
+                "reasons": [], "matched_skills": ["Python"], "missing_required_skills": [],
+            }, evaluated_at=datetime.now(timezone.utc), valid_until=datetime.now(timezone.utc) + timedelta(days=1),
+        ))
+        db.commit()
+        result = shared_opportunities.page_for_owner(db, owner, filters={
+            "min_score": "80", "recommendation": "Apply Today", "remote_type": "Remote",
+            "profile_eligibility": "ELIGIBLE", "target_group": "Semiconductors",
+        }, page_size=10)
+
+    assert result["total"] == 1
+    assert result["items"][0]["fit_score"] == 82
+    assert result["items"][0]["profile_evaluation"]["recommendation"] == "Apply Today"
 
 
 def test_profile_content_changes_invalidate_durable_evaluations(engine, monkeypatch):

@@ -5,6 +5,7 @@ import {
   dashboardOwnerId,
   InFlightRequestKeys,
   isJobPageResponse,
+  isOpportunityPageResponse,
   isStatsResponse,
 } from "@/lib/dashboard-contract";
 
@@ -19,6 +20,7 @@ const summary = {
   public_unknown_status_or_evidence: 100,
   favorites: 0,
   recommendations_status: "calculating",
+  evaluation_queue: { ready: 0, pending: 1412, queued: 1412, processing: 0, failed: 0 },
   best_matches: [{ id: -1, program: "Research role", organization: "University", official_url: "https://example.org/role" }],
   recent: [],
 };
@@ -38,12 +40,18 @@ describe("dashboard response contracts", () => {
     );
     expect(isStatsResponse(legacyStats)).toBe(false);
     expect(isStatsResponse({ ...stats, opportunity_catalog: { ...summary, total_unique: "1412" } })).toBe(false);
-    expect(isStatsResponse({ ...stats, opportunity_catalog: { ...summary, recommendations_status: "failed" } })).toBe(false);
+    expect(isStatsResponse({ ...stats, opportunity_catalog: { ...summary, evaluation_queue: { ...summary.evaluation_queue, failed: "one" } } })).toBe(false);
   });
 
   it("accepts a bounded page shape and rejects malformed rows container", () => {
     expect(isJobPageResponse({ items: [], total: 1412, page: 1, page_size: 24 })).toBe(true);
     expect(isJobPageResponse({ items: {}, total: 0, page: 1, page_size: 24 })).toBe(false);
+  });
+
+  it("accepts the unified opportunity projection used by the Dashboard queue", () => {
+    const page = { items: [{ id: -5, program: "Research role", organization: "Institute", official_url: "https://example.org/role", fit_score: null }], total: 1, page: 1, page_size: 10 };
+    expect(isOpportunityPageResponse(page)).toBe(true);
+    expect(isOpportunityPageResponse({ ...page, items: [{ ...page.items[0], fit_score: "79" }] })).toBe(false);
   });
 
   it("scopes browser cache keys to a resolved user id", () => {

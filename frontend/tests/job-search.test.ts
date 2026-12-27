@@ -48,16 +48,23 @@ describe("job search state", () => {
     expect(params.get("rating_order")).toBe("highest");
   });
 
-  it("filters important opportunities by the same dashboard query", () => {
+  it("sends the Dashboard priority queue to the unified opportunity projection", () => {
     const query = buildPriorityResultsQuery({
-      q: "google", minScore: "", ratingOrder: "highest", remoteType: "",
-      eligibility: "", recommendation: "", date: "Any date", targetGroup: "",
+      q: "google", minScore: "80", ratingOrder: "lowest", remoteType: "Remote",
+      eligibility: "ELIGIBLE", recommendation: "Apply Today", date: "Last 7 days", targetGroup: "Semiconductors",
     });
     const params = new URLSearchParams(query.split("?")[1]);
+    expect(query.startsWith("/api/opportunities/page?")).toBe(true);
     expect(params.get("q")).toBe("google");
-    expect(params.get("search_fields")).toBe("listing");
-    expect(params.get("priority")).toBe("true");
-    expect(params.get("include_ineligible")).toBe("true");
+    expect(params.get("min_score")).toBe("80");
+    expect(params.get("sort")).toBe("Lowest Match");
+    expect(params.get("remote_type")).toBe("Remote");
+    expect(params.get("profile_eligibility")).toBe("ELIGIBLE");
+    expect(params.get("recommendation")).toBe("Apply Today");
+    expect(params.get("date")).toBe("Last 7 days");
+    expect(params.get("target_group")).toBe("Semiconductors");
+    expect(params.has("priority")).toBe(false);
+    expect(params.has("include_ineligible")).toBe(false);
   });
 
   it("sends the selected rating order with current-result filters", () => {

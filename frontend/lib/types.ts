@@ -207,7 +207,8 @@ export interface OpportunityCatalogSummary {
   public_verified_open: number;
   public_unknown_status_or_evidence: number;
   favorites: number;
-  recommendations_status: "ready" | "calculating";
+  recommendations_status: "ready" | "calculating" | "failed";
+  evaluation_queue: { ready: number; pending: number; queued: number; processing: number; failed: number };
   best_matches: OpportunitySummaryItem[];
   recent: OpportunitySummaryItem[];
 }
