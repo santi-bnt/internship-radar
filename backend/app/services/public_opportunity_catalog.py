@@ -6,7 +6,7 @@ from hashlib import sha256
 import json
 import re
 from typing import Any
-from urllib.parse import parse_qsl, urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from sqlalchemy import and_, inspect, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -87,6 +87,59 @@ def public_payload_hash(payload: dict[str, Any]) -> str:
     return sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def _normalized_public_url(value: str) -> str:
+    """Normalize harmless URL variance for cross-source posting deduplication."""
+    parsed = urlparse(value.strip())
+    query = [
+        (key, val) for key, val in parse_qsl(parsed.query, keep_blank_values=True)
+        if not key.casefold().startswith("utm_") and key.casefold() not in {"gh_src", "source", "ref"}
+    ]
+    host = (parsed.hostname or "").casefold()
+    port = parsed.port
+    netloc = host if port in (None, 443) else f"{host}:{port}"
+    path = parsed.path.rstrip("/") or "/"
+    return urlunparse(("https", netloc, path, "", urlencode(sorted(query)), ""))
+
+
+def _public_posting_identity(official_url: str, company: str, title: str) -> tuple[str, ...]:
+    normalized_url = _normalized_public_url(official_url)
+    path = urlparse(normalized_url).path
+    specific_id = re.search(
+        r"/(?:jobs?|postings?|requisitions?)/(?:\d{5,}|[0-9a-f]{8}-[0-9a-f-]{20,}|[a-z0-9_-]{20,})(?:/|$)",
+        path,
+        re.IGNORECASE,
+    )
+    if specific_id:
+        return ("posting-url", normalized_url)
+    # Generic career/research landing pages can legitimately list several
+    # opportunities, so their title and company distinguish the postings.
+    company_key = re.sub(r"[^a-z0-9]+", " ", company.casefold()).strip()
+    title_key = re.sub(r"[^a-z0-9]+", " ", title.casefold()).strip()
+    return ("landing-page", normalized_url, company_key, title_key)
+
+
+def _in_automation_geography(payload: dict[str, Any]) -> bool:
+    """Apply the approved discovery scope; unknown locations stay out of recommendations."""
+    from app.services.normalization import detect_country, normalize_country
+
+    country = normalize_country(payload["country"])
+    if country in {"Unknown", "Remote"}:
+        country = detect_country(payload["location"])
+    category = re.sub(r"[\s-]+", "_", payload["category"].casefold()).strip("_")
+    if category in {"research", "research_internship"}:
+        return country in {"United States", "Canada"}
+    if category in {"job", "industry", "internship", "industry_internship"}:
+        return country in {"Mexico", "United States", "Canada"}
+    return False
+
+
+def _public_country(job: Job) -> str:
+    from app.services.normalization import detect_country, normalize_country
+
+    country = normalize_country(str(job.country or ""))
+    return detect_country(str(job.location or "")) if country == "Unknown" else country
+
+
 def public_payload(job: Job) -> dict[str, Any]:
     """Construct exactly the allowlisted payload; never serialize ORM objects."""
     source = _safe_text(job.discovered_from_source or job.source_name, field="source_key", limit=180)
@@ -95,7 +148,13 @@ def public_payload(job: Job) -> dict[str, Any]:
         raise ValueError("Private-data marker found in public source field")
     external = _safe_text(job.external_id or job.ats_requisition_id or "", field="external_key", limit=512)
     url = _official_url(job)
-    identity = external or url
+    if external:
+        identity = external
+    elif _public_posting_identity(url, job.company, job.title)[0] == "posting-url":
+        identity = url
+    else:
+        identity_material = f"{job.company.casefold().strip()}\n{job.title.casefold().strip()}"
+        identity = "listing:" + sha256(identity_material.encode("utf-8")).hexdigest()[:32]
     evidence_url = str(job.original_source_url or job.source_url or url).strip()
     evidence_parsed = urlparse(evidence_url)
     if (
@@ -116,7 +175,7 @@ def public_payload(job: Job) -> dict[str, Any]:
         "title": _safe_text(job.title, field="title", limit=300),
         "description": description,
         "location": _safe_text(job.location, field="location", limit=500),
-        "country": _safe_text(job.country, field="country", limit=120),
+        "country": _safe_text(_public_country(job), field="country", limit=120),
         "category": _safe_text(job.opportunity_type or "job", field="category", limit=80),
         "official_url": url,
         "posted_date": _calendar_date(job.official_posted_at or job.posted_at),
@@ -136,12 +195,17 @@ def public_payload(job: Job) -> dict[str, Any]:
     return payload
 
 
-def export_public_opportunities(db: Session, *, owner_user_id: str | None = None) -> dict[str, Any]:
+def export_public_opportunities(
+    db: Session,
+    *,
+    owner_user_id: str | None = None,
+    enforce_automation_scope: bool = False,
+) -> dict[str, Any]:
     statement = select(Job)
     if owner_user_id is not None:
         statement = statement.where(Job.owner_user_id == owner_user_id)
     jobs = list(db.scalars(statement.order_by(Job.id)))
-    by_identity: dict[tuple[str, str], dict[str, Any]] = {}
+    by_identity: dict[tuple[str, ...], dict[str, Any]] = {}
     excluded: dict[str, int] = {}
     for job in jobs:
         try:
@@ -160,10 +224,13 @@ def export_public_opportunities(db: Session, *, owner_user_id: str | None = None
                 reason = "validation_error"
             excluded[reason] = excluded.get(reason, 0) + 1
             continue
-        identity = (
-            payload["source_key"].casefold(),
-            payload["external_key"].casefold(),
-            payload["official_url"].casefold().rstrip("/"),
+        if enforce_automation_scope and not _in_automation_geography(payload):
+            excluded["unsupported_category_or_geography"] = excluded.get("unsupported_category_or_geography", 0) + 1
+            continue
+        # The official URL is the cross-source stable identity. Keep the best
+        # evidence payload while avoiding a second row for alternate ATS feeds.
+        identity = _public_posting_identity(
+            payload["official_url"], payload["company"], payload["title"],
         )
         current = by_identity.get(identity)
         rank = lambda row: (
@@ -237,7 +304,12 @@ def validate_public_catalog_schema(engine) -> dict[str, Any]:
     return {"table": "public_opportunities", "columns": len(columns), "identity_unique": True, "foreign_keys": 0}
 
 
-def import_public_opportunities(db: Session, payload: dict[str, Any]) -> dict[str, int]:
+def import_public_opportunities(
+    db: Session,
+    payload: dict[str, Any],
+    *,
+    deduplicate_cross_source: bool = False,
+) -> dict[str, int]:
     if payload.get("schema_version") != EXPORT_SCHEMA_VERSION:
         raise ValueError("Unsupported public catalog export version")
     rows = payload.get("opportunities")
@@ -247,7 +319,23 @@ def import_public_opportunities(db: Session, payload: dict[str, Any]) -> dict[st
         raise RuntimeError("Public catalog import supports PostgreSQL and SQLite only")
     validate_public_catalog_schema(db.bind)
 
-    inserted = updated = unchanged = 0
+    inserted = updated = unchanged = cross_source_deduplicated = 0
+    # The schema's source/external/URL constraint protects exact identities.
+    # Also reuse a stable existing identity when another source reports the
+    # same normalized official URL, without deleting rows or their tracking.
+    existing_by_identity: dict[tuple[str, ...], tuple[str, str, str]] = {}
+    if deduplicate_cross_source:
+        for source_key, external_key, official_url, company, title in db.execute(
+            select(
+                PublicOpportunity.source_key,
+                PublicOpportunity.external_key,
+                PublicOpportunity.official_url,
+                PublicOpportunity.company,
+                PublicOpportunity.title,
+            ).order_by(PublicOpportunity.id)
+        ):
+            identity = _public_posting_identity(official_url, company, title)
+            existing_by_identity.setdefault(identity, (source_key, external_key, official_url))
     transaction = db.begin_nested() if db.in_transaction() else db.begin()
     with transaction:
         for raw in rows:
@@ -279,6 +367,12 @@ def import_public_opportunities(db: Session, payload: dict[str, Any]) -> dict[st
                 raise ValueError("Public opportunity failed URL or privacy checks")
             if public_payload_hash(row) != row["payload_hash"]:
                 raise ValueError("Public opportunity payload hash mismatch")
+            identity = _public_posting_identity(row["official_url"], row["company"], row["title"])
+            stable_identity = existing_by_identity.get(identity)
+            if stable_identity and stable_identity != (row["source_key"], row["external_key"], row["official_url"]):
+                row["source_key"], row["external_key"], row["official_url"] = stable_identity
+                row["payload_hash"] = public_payload_hash(row)
+                cross_source_deduplicated += 1
             values = dict(row, posted_date=posted, deadline=deadline, evidence_checked_at=checked)
             table = PublicOpportunity.__table__
             dialect = db.bind.dialect.name
@@ -310,5 +404,16 @@ def import_public_opportunities(db: Session, payload: dict[str, Any]) -> dict[st
                 inserted += int(bool(existed))
             else:
                 unchanged += 1
+            if deduplicate_cross_source:
+                existing_by_identity.setdefault(
+                    _public_posting_identity(values["official_url"], values["company"], values["title"]),
+                    (values["source_key"], values["external_key"], values["official_url"]),
+                )
     count = db.scalar(select(__import__("sqlalchemy").func.count()).select_from(PublicOpportunity)) or 0
-    return {"received": len(rows), "inserted_or_updated": inserted, "unchanged": unchanged, "total": count}
+    return {
+        "received": len(rows),
+        "inserted_or_updated": inserted,
+        "unchanged": unchanged,
+        "cross_source_deduplicated": cross_source_deduplicated,
+        "total": count,
+    }

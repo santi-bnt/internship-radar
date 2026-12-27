@@ -45,7 +45,7 @@ ROLE_SEARCH_TERMS: dict[str, str] = {
 
 GUADALAJARA_METRO_ALIASES = {
     "guadalajara", "zapopan", "tlaquepaque", "san pedro tlaquepaque",
-    "tlajomulco", "tlajomulco de zuniga", "el salto", "jalisco",
+    "tlajomulco", "tlajomulco de zuniga", "el salto",
     "guadalajara metropolitan area", "gdl", "guadalajara metro",
 }
 

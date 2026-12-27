@@ -84,6 +84,91 @@ def test_export_is_allowlisted_and_never_serializes_private_relationships(engine
         assert "PRIVATE-NOTE" not in serialized
 
 
+def test_discovery_export_deduplicates_sources_and_enforces_approved_geography(engine):
+    with Session(engine) as db:
+        db.add_all([
+            Job(
+                owner_user_id="automation", source_name="ATS A", source_url="https://jobs.example/",
+                company="Example", title="Systems Intern", location="Austin, TX",
+                country="United States", opportunity_type="job", description="Public listing",
+                apply_url="https://jobs.example/req-1?utm_source=ats-a", official_apply_url="https://jobs.example/req-1?utm_source=ats-a",
+                external_id="req-1", raw_data_hash="a" * 64,
+            ),
+            Job(
+                owner_user_id="automation", source_name="Community B", source_url="https://community.example/",
+                company="Example", title="Systems Intern", location="Austin, TX", country="USA",
+                opportunity_type="job", description="Same public listing",
+                apply_url="https://JOBS.example/req-1/", official_apply_url="https://JOBS.example/req-1/",
+                external_id="different-source-id", raw_data_hash="b" * 64,
+            ),
+            Job(
+                owner_user_id="automation", source_name="Mexico ATS", source_url="https://mexico.example/",
+                company="Example Mexico", title="Firmware Intern", location="Guadalajara, Jalisco, Mexico",
+                country="Mexico", opportunity_type="job", description="Mexico industry listing",
+                apply_url="https://mexico.example/req-2", official_apply_url="https://mexico.example/req-2",
+                external_id="req-mx", raw_data_hash="e" * 64,
+            ),
+            Job(
+                owner_user_id="automation", source_name="Canada ATS", source_url="https://canada.example/",
+                company="Example Canada", title="Systems Intern", location="Toronto, Canada",
+                country="Canada", opportunity_type="industry", description="Canada industry listing",
+                apply_url="https://canada.example/req-3", official_apply_url="https://canada.example/req-3",
+                external_id="req-ca", raw_data_hash="f" * 64,
+            ),
+            Job(
+                owner_user_id="automation", source_name="US University", source_url="https://university.example/",
+                company="Example University", title="Research Intern", location="Boston, MA, United States",
+                country="United States", opportunity_type="research", description="US research listing",
+                apply_url="https://university.example/research-1", official_apply_url="https://university.example/research-1",
+                external_id="research-us", raw_data_hash="1" * 64,
+            ),
+            Job(
+                owner_user_id="automation", source_name="Canada University", source_url="https://canada-university.example/",
+                company="Example University Canada", title="Research Intern", location="Toronto, Canada",
+                country="Canada", opportunity_type="research", description="Canada research listing",
+                apply_url="https://canada-university.example/research-1", official_apply_url="https://canada-university.example/research-1",
+                external_id="research-ca", raw_data_hash="2" * 64,
+            ),
+            Job(
+                owner_user_id="automation", source_name="Research Feed", source_url="https://allenai.org/careers",
+                company="Allen Institute for AI", title="Ai2 AI for Science Research Internship",
+                location="Seattle, WA, United States", country="United States", opportunity_type="research",
+                description="Public AI for Science posting", apply_url="https://allenai.org/careers",
+                official_apply_url="https://allenai.org/careers", external_id="ai-science",
+                raw_data_hash="3" * 64,
+            ),
+            Job(
+                owner_user_id="automation", source_name="Research Feed", source_url="https://allenai.org/careers",
+                company="Allen Institute for AI", title="Ai2 Open Ecosystem Research Internship",
+                location="Seattle, WA, United States", country="United States", opportunity_type="research",
+                description="Public open ecosystem posting", apply_url="https://allenai.org/careers",
+                official_apply_url="https://allenai.org/careers", external_id="open-ecosystem",
+                raw_data_hash="4" * 64,
+            ),
+            Job(
+                owner_user_id="automation", source_name="Research MX", source_url="https://research.example/",
+                company="Example University", title="Research Intern", location="Guadalajara, Mexico",
+                country="Mexico", opportunity_type="research", description="Out of approved research scope",
+                apply_url="https://research.example/mx", official_apply_url="https://research.example/mx",
+                external_id="research-mx", raw_data_hash="c" * 64,
+            ),
+            Job(
+                owner_user_id="automation", source_name="Unknown Board", source_url="https://unknown.example/",
+                company="Example", title="Intern", location="Remote", country="Unknown",
+                opportunity_type="job", description="Country not established",
+                apply_url="https://unknown.example/unknown", official_apply_url="https://unknown.example/unknown",
+                external_id="unknown-location", raw_data_hash="d" * 64,
+            ),
+        ])
+        db.commit()
+        payload = export_public_opportunities(db, owner_user_id="automation", enforce_automation_scope=True)
+    assert payload["count"] == 7
+    assert payload["deduplicated_count"] == 1
+    assert payload["excluded_reasons"]["unsupported_category_or_geography"] == 2
+    categories_by_country = {(row["category"], row["country"]) for row in payload["opportunities"]}
+    assert {("job", "United States"), ("job", "Mexico"), ("industry", "Canada"), ("research", "United States"), ("research", "Canada")} <= categories_by_country
+
+
 def test_import_is_idempotent_and_does_not_touch_personal_tables(engine):
     payload = {
         "schema_version": 1,
@@ -110,6 +195,45 @@ def test_import_is_idempotent_and_does_not_touch_personal_tables(engine):
         assert db.scalar(select(ResumeProfile)) is None
         assert db.scalar(select(UserProfile)) is None
         assert db.scalar(select(Application)) is None
+
+
+def test_catalog_import_reuses_existing_identity_for_normalized_cross_source_url(engine):
+    from app.services.public_opportunity_catalog import public_payload_hash
+
+    first = {
+        "source_key": "Official ATS", "external_key": "ats-123", "company": "Example",
+        "title": "Firmware Intern", "description": "Public listing", "location": "Austin, TX",
+        "country": "United States", "category": "job", "official_url": "https://jobs.example/req/123",
+        "posted_date": None, "deadline": None, "status": "unknown", "evidence_source": "",
+        "evidence_url": "https://jobs.example/req/123", "evidence_checked_at": None, "payload_hash": "",
+    }
+    first["payload_hash"] = public_payload_hash(first)
+    second = dict(first, source_key="Community Feed", external_key="community-123",
+                  official_url="https://JOBS.example/req/123/?utm_source=community",
+                  evidence_url="https://JOBS.example/req/123/?utm_source=community")
+    second["payload_hash"] = public_payload_hash(second)
+    with Session(engine) as db:
+        import_public_opportunities(db, {"schema_version": 1, "count": 1, "opportunities": [first]})
+        row = db.scalar(select(PublicOpportunity).where(PublicOpportunity.source_key == "Official ATS"))
+        assert row is not None
+        original_id = row.id
+
+        merged = import_public_opportunities(
+            db,
+            {"schema_version": 1, "count": 1, "opportunities": [second]},
+            deduplicate_cross_source=True,
+        )
+        rows = list(db.scalars(select(PublicOpportunity).where(PublicOpportunity.official_url.ilike("%jobs.example/req/123%"))))
+        assert merged["cross_source_deduplicated"] == 1
+        assert len(rows) == 1 and rows[0].id == original_id
+        assert (rows[0].source_key, rows[0].external_key) == ("Official ATS", "ats-123")
+
+        repeated = import_public_opportunities(
+            db,
+            {"schema_version": 1, "count": 1, "opportunities": [second]},
+            deduplicate_cross_source=True,
+        )
+        assert repeated["total"] == 1
 
 
 def test_stale_catalog_sync_cannot_replace_newer_public_verification(engine):
@@ -1104,4 +1228,5 @@ def test_automation_identity_bootstrap_is_neutral_scoped_and_idempotent(engine, 
         sources = list(db.scalars(select(CompanySource)))
         assert sources
         assert all(source.owner_user_id == "automation-service" for source in sources)
+        assert all(source.geography_scope == "MX_US_CANADA" for source in sources)
         assert all(not source.notes for source in sources)

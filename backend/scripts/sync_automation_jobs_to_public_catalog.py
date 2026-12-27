@@ -15,9 +15,11 @@ def main() -> int:
         raise SystemExit("A distinct AUTOMATION_USER_ID and PRIMARY_USER_ID deny-list are required")
     with SessionLocal() as db:
         db.info["owner_user_id"] = owner_id
-        payload = export_public_opportunities(db, owner_user_id=owner_id)
+        payload = export_public_opportunities(
+            db, owner_user_id=owner_id, enforce_automation_scope=True,
+        )
         db.commit()  # End the read transaction before the import transaction.
-        result = import_public_opportunities(db, payload)
+        result = import_public_opportunities(db, payload, deduplicate_cross_source=True)
     print(json.dumps({
         "automation_owner_rows": payload["source_rows"],
         "public_candidates": payload["count"],
