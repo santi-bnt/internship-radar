@@ -18,7 +18,7 @@ from app.services.best_resume import (
 from app.services.resume_generation import generate_local_content, generate_resume, render_latex
 from app.security.identity import ALONSO_EMAIL, ALONSO_USER_ID, JOSHUA_EMAIL, JOSHUA_USER_ID
 from conftest import security_headers
-from test_kospie_resumes import candidate
+from resume_profile_fixtures import candidate
 
 
 def test_best_resume_can_select_four_relevant_courses_and_certifications():

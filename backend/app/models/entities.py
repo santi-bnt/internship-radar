@@ -364,7 +364,12 @@ class ResumeProfile(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
 
 
-class KospieProfile(Base):
+class ArchivedProgramPreferences(Base):
+    """Read-free mapping preserving an existing table in Alembic metadata.
+
+    The retired workspace has no API or service. Keep its historical table
+    represented so future metadata-based migrations do not infer a DROP TABLE.
+    """
     __tablename__ = "kospie_profiles"
 
     owner_user_id: Mapped[str] = mapped_column(String(320), primary_key=True)

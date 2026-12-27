@@ -1,6 +1,10 @@
 name: Isolated Render Free memory and PostgreSQL soak
 
 on:
+  pull_request:
+    paths:
+      - "backend/**"
+      - ".github/workflows/render-free-memory-soak.yml"
   workflow_dispatch:
     inputs:
       confirm_isolated_postgres:
@@ -31,7 +35,7 @@ concurrency:
 
 jobs:
   isolated-postgres-and-512m-container:
-    if: ${{ inputs.confirm_isolated_postgres == 'yes' }}
+    if: ${{ github.event_name == 'pull_request' || inputs.confirm_isolated_postgres == 'yes' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     services:
@@ -66,9 +70,9 @@ jobs:
         run: >-
           python backend/scripts/render_memory_soak.py
           --image internship-radar-memory-soak
-          --mode "${{ inputs.test_mode }}"
+          --mode "${{ github.event_name == 'pull_request' && 'smoke' || inputs.test_mode }}"
           --sizes 1412,5000,10000
-          --soak-minutes "${{ inputs.soak_minutes }}"
+          --soak-minutes "${{ github.event_name == 'pull_request' && '30' || inputs.soak_minutes }}"
           --report memory-soak-results.json
       - name: Upload synthetic metrics report
         if: ${{ always() }}

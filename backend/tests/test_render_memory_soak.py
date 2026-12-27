@@ -21,8 +21,6 @@ from app.main import app
 from app.models import AuthorizedAccount, PublicOpportunity, ResumeProfile
 from app.security import identity
 from app.services.shared_opportunities import _profile_evaluation
-from app.schemas.api import KospieAnalysisRead
-from app.services.kospie import DEFAULT_INTERESTS, DEFAULT_UNIVERSITIES, analyze_kospie_profile
 from scripts import render_memory_soak as soak
 from conftest import security_headers
 
@@ -286,73 +284,6 @@ def test_scale_reset_drops_only_the_guarded_postgres_schema_with_cascade(monkeyp
     assert statements == ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"]
 
 
-def test_synthetic_kospie_profile_satisfies_existing_validation_and_rejects_missing_location():
-    from types import SimpleNamespace
-
-    candidate, resume = soak.synthetic_kospie_profile()
-    config = SimpleNamespace(
-        selected_universities_json=list(DEFAULT_UNIVERSITIES),
-        primary_interests_json=list(DEFAULT_INTERESTS),
-    )
-    result = KospieAnalysisRead.model_validate(analyze_kospie_profile(resume, candidate, config))
-    assert len(result.selected_universities) == 3
-    assert len(result.recommended_skills) >= 8
-    assert len(result.recommended_projects) == 4
-
-    resume.location = ""
-    with pytest.raises(ValueError, match="Resume Profile requires location"):
-        analyze_kospie_profile(resume, candidate, config)
-
-
-def test_kospie_http_endpoint_reports_missing_location_and_accepts_complete_synthetic_profile():
-    owner = settings.primary_user_id
-    candidate, resume = soak.synthetic_kospie_profile()
-    candidate.owner_user_id = owner
-    resume.user_id = owner
-    resume.location = ""
-
-    test_engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    Base.metadata.create_all(test_engine)
-    with Session(test_engine) as db:
-        db.add_all([candidate, resume])
-        db.commit()
-
-    def override_get_db():
-        with Session(test_engine) as db:
-            db.info["owner_user_id"] = owner
-            yield db
-
-    previous = app.dependency_overrides.get(get_db)
-    app.dependency_overrides[get_db] = override_get_db
-    try:
-        with TestClient(app, headers=security_headers()) as client:
-            invalid = client.post("/api/kospie/analyze")
-            assert invalid.status_code == 422
-            assert invalid.json() == {"detail": "Resume Profile requires location."}
-
-            with Session(test_engine) as db:
-                stored = db.scalar(select(ResumeProfile).where(ResumeProfile.user_id == owner))
-                assert stored is not None
-                stored.location = "Guadalajara, Jalisco, Mexico"
-                db.commit()
-
-            valid = client.post("/api/kospie/analyze")
-            assert valid.status_code == 200, valid.text
-            assert len(valid.json()["selected_universities"]) == 3
-            assert len(valid.json()["recommended_skills"]) >= 8
-            assert len(valid.json()["recommended_projects"]) == 4
-    finally:
-        if previous is None:
-            app.dependency_overrides.pop(get_db, None)
-        else:
-            app.dependency_overrides[get_db] = previous
-        test_engine.dispose()
-
-
 def test_soak_timeout_budgets_distinguish_normal_scoring_and_document_requests():
     assert soak.timeout_for("GET", "/api/applications").read == 15
     assert soak.timeout_for("GET", "/api/stats").read == 45
@@ -403,7 +334,7 @@ def test_http_error_report_keeps_sanitized_detail_but_drops_submitted_values():
         @staticmethod
         def json():
             return {"detail": [{
-                "loc": ["body", "email"], "msg": f"invalid value {soak.EMAIL_KOSPIE}",
+                "loc": ["body", "email"], "msg": f"invalid value {soak.EMAIL_B}",
                 "type": "value_error", "input": "private-input-must-not-be-kept",
             }]}
 
@@ -412,15 +343,15 @@ def test_http_error_report_keeps_sanitized_detail_but_drops_submitted_values():
             return Response()
 
     with TemporaryDirectory(prefix="ir-memory-http-error-") as directory:
-        report = {"report_path": str(Path(directory) / "report.json"), "phase": "kospie", "requests": []}
-        response, _ = soak.request(Client(), "/api/kospie/analyze", {}, method="POST", report=report)
+        report = {"report_path": str(Path(directory) / "report.json"), "phase": "resume_studio", "requests": []}
+        response, _ = soak.request(Client(), "/api/resume-studio/analysis", {}, method="GET", report=report)
         assert response.status_code == 422
         saved = json.loads(Path(report["report_path"]).read_text(encoding="utf-8"))
         detail = saved["failed_request"]["error_detail"]
         assert detail == [{"location": "body.email", "message": "invalid value [redacted]", "type": "value_error"}]
         serialized = json.dumps(saved)
         assert "private-input-must-not-be-kept" not in serialized
-        assert soak.EMAIL_KOSPIE not in serialized
+        assert soak.EMAIL_B not in serialized
 
 
 def test_tracked_timeout_persists_failed_endpoint_and_memory(monkeypatch):
@@ -448,9 +379,14 @@ def test_tracked_timeout_persists_failed_endpoint_and_memory(monkeypatch):
 
 def test_soak_workflow_exposes_manual_smoke_without_schedules():
     workflow_path = Path(__file__).parents[2] / ".github" / "workflows" / "render-free-memory-soak.yml"
-    workflow = yaml.load(workflow_path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    workflow_source = workflow_path.read_text(encoding="utf-8")
+    workflow = yaml.load(workflow_source, Loader=yaml.BaseLoader)
 
-    assert set(workflow["on"]) == {"workflow_dispatch"}
+    assert set(workflow["on"]) == {"pull_request", "workflow_dispatch"}
+    assert "  schedule:" not in workflow_source
+    assert workflow["jobs"]["isolated-postgres-and-512m-container"]["if"] == "${{ github.event_name == 'pull_request' || inputs.confirm_isolated_postgres == 'yes' }}"
+    assert "github.event_name == 'pull_request' && 'smoke' || inputs.test_mode" in workflow_source
+    assert "github.event_name == 'pull_request' && '30' || inputs.soak_minutes" in workflow_source
     inputs = workflow["on"]["workflow_dispatch"]["inputs"]
     assert inputs["confirm_isolated_postgres"]["default"] == "no"
     assert inputs["test_mode"]["options"] == ["smoke", "full"]
@@ -658,10 +594,10 @@ def test_full_benchmark_flow_handles_all_simulated_http_responses(monkeypatch, c
     assert report["restart"]["status"] == "passed"
     assert report["restart"]["persistent_scores"] == "passed"
     assert ("GET", "/api/opportunities/page") in simulated_client.routes
-    assert ("POST", "/api/kospie/analyze") in simulated_client.routes
     assert ("GET", "/api/generated-resumes/10/pdf") in simulated_client.routes
     assert ("GET", "/api/generated-resumes/20/pdf") in simulated_client.routes
     assert ("GET", "/api/jobs") in simulated_client.routes
+    assert not any("kospie" in route.casefold() for _method, route in simulated_client.routes)
     capsys.readouterr()
 
 

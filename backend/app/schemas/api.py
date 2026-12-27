@@ -1267,56 +1267,8 @@ class GeneratedResumeRead(BaseModel):
 
 
 class ResumeGenerateRequest(BaseModel):
-    resume_target: Literal["recommended", "software_engineering", "embedded_firmware", "electrical_validation", "hardware_engineering", "robotics_research", "kospie_germany"] = "recommended"
+    resume_target: Literal["recommended", "software_engineering", "embedded_firmware", "electrical_validation", "hardware_engineering", "robotics_research"] = "recommended"
     regenerate: bool = False
-
-
-KOSPIE_INTERESTS = {
-    "Robotics", "Embedded Systems", "Control", "Automation", "Computer Vision", "Digital Systems",
-}
-
-
-class KospieProfilePayload(BaseModel):
-    selected_universities_json: list[str] = Field(min_length=3, max_length=3)
-    primary_interests_json: list[str] = Field(default_factory=list, max_length=6)
-
-    @field_validator("selected_universities_json")
-    @classmethod
-    def validate_universities(cls, value: list[str]) -> list[str]:
-        cleaned = [" ".join(item.split()) for item in value]
-        if any(not item for item in cleaned) or len({item.casefold() for item in cleaned}) != 3:
-            raise ValueError("Select exactly three distinct German universities.")
-        return cleaned
-
-    @field_validator("primary_interests_json")
-    @classmethod
-    def validate_interests(cls, value: list[str]) -> list[str]:
-        cleaned = list(dict.fromkeys(" ".join(item.split()) for item in value if item.strip()))
-        unsupported = [item for item in cleaned if item not in KOSPIE_INTERESTS]
-        if unsupported:
-            raise ValueError(f"Unsupported engineering interests: {', '.join(unsupported)}")
-        return cleaned
-
-
-class KospieProfileRead(KospieProfilePayload, ORMModel):
-    owner_user_id: str
-    program_name: str
-    organization: str
-    program_type: str
-    created_at: datetime
-    updated_at: datetime
-
-
-class KospieAnalysisRead(BaseModel):
-    academic_strengths: list[str] = Field(default_factory=list)
-    technical_strengths: list[str] = Field(default_factory=list)
-    recommended_projects: list[dict[str, Any]] = Field(default_factory=list)
-    recommended_skills: list[str] = Field(default_factory=list)
-    recommended_coursework: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
-    language_status: list[dict[str, Any]] = Field(default_factory=list)
-    eligibility: list[dict[str, Any]] = Field(default_factory=list)
-    selected_universities: list[str] = Field(min_length=3, max_length=3)
-    primary_interests: list[str] = Field(default_factory=list)
 
 
 class ResearchOpportunityCreate(BaseModel):

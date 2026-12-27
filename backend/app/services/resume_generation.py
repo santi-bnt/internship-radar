@@ -92,7 +92,6 @@ CORRUPT_CHARACTERS = {"\u00ad", "\ufffe", "\ufffd"}
 VALID_CLASSIFICATIONS = {
     "General Engineering",
     "Hardware / Systems Integration",
-    "KOSPIE / Germany Engineering",
     "Talent Community",
     "Software Engineering",
     "Backend / Data",
@@ -322,9 +321,7 @@ def _organization_token(organization: str) -> str:
 
 
 def resume_filename(full_name: str, organization: str, resume_target: str, target_role: str = "", variant: str = "") -> str:
-    if resume_target == "kospie_germany":
-        stem = f"{full_name}_KOSPIE_DAAD_CV"
-    elif resume_target == "robotics_research":
+    if resume_target == "robotics_research":
         context = "_".join(item for item in (_organization_token(organization), variant) if item)
         stem = f"{full_name}_{context}_{'Research_CV' if context else 'Robotics_Research_CV'}"
     else:
@@ -460,16 +457,6 @@ def _ensure_verified_skill_section(
             "registry_size": len(build_verified_skill_registry(verified_profile)),
         })
         return
-    if content.application_type == "KOSPIE_PROGRAM" and not verification["removed"]:
-        content.selected_skills = requested
-        existing_matches = {item.skill: item for item in content.job_skill_matches}
-        content.job_skill_matches = [existing_matches[skill] for skill in requested]
-        content.skill_verification = ResumeSkillVerification.model_validate({
-            "all_verified": True,
-            "verified": requested,
-            "removed": [],
-            "registry_size": len(build_verified_skill_registry(verified_profile)),
-        })
         return
     result = select_job_skills(
         job,
@@ -606,11 +593,7 @@ def validate_generated_resume(
         ]:
             raise ValueError("Rendered projects do not match the TailoringPlan decisions.")
     summary_words = len(_words(content.summary))
-    is_kospie = content.application_type == "KOSPIE_PROGRAM"
-    if is_kospie:
-        if summary_words > 55:
-            raise ValueError("KOSPIE summary must contain at most 55 words.")
-    elif content.application_type == "TALENT_COMMUNITY":
+    if content.application_type == "TALENT_COMMUNITY":
         if summary_words > 35:
             raise ValueError("Company resume summary must be at most 35 words.")
     elif not 35 <= summary_words <= 55:
@@ -647,8 +630,8 @@ def validate_generated_resume(
         raise ValueError("Every selected skill must retain its job match explanation.")
 
     project_map = _profile_project_map(verified_profile)
-    project_minimum, project_maximum = (4, 5) if is_kospie else (2, 4)
-    if minimum_projects is not None and not is_kospie:
+    project_minimum, project_maximum = 2, 4
+    if minimum_projects is not None:
         project_minimum = minimum_projects
     if not project_minimum <= len(content.projects) <= project_maximum:
         raise ValueError(
@@ -699,7 +682,7 @@ def validate_generated_resume(
                 raise ValueError("Generated resume contains duplicate project bullets.")
             seen_bullets.add(normalized_bullet)
 
-    course_limit = 8 if is_kospie else 5 if content.compact_coursework else 4 if content.application_type == "PROFILE_PORTFOLIO" else 2
+    course_limit = 5 if content.compact_coursework else 4 if content.application_type == "PROFILE_PORTFOLIO" else 2
     if len(content.coursework) > course_limit:
         raise ValueError(f"Resume may contain at most {course_limit} courses.")
     verified_courses = {
@@ -746,14 +729,6 @@ def validate_generated_resume(
         raise ValueError("Generated resume contains an unverified certification.")
     if any(char in payload for char in CORRUPT_CHARACTERS):
         raise ValueError("Generated resume contains corrupt Unicode characters.")
-    if is_kospie:
-        expected_languages = set(getattr(job, "kospie_resume_languages", []) or [])
-        if set(content.languages) != expected_languages:
-            raise ValueError("KOSPIE resume languages must match verified language evidence.")
-        verified_additional = set(getattr(job, "kospie_additional_information", []) or [])
-        if any(item not in verified_additional for item in content.additional_information):
-            raise ValueError("KOSPIE resume contains unverified additional information.")
-
     content.quality_checks.canonical_degree_name = True
     content.quality_checks.no_unsupported_claims = True
     content.quality_checks.no_artificial_language = True
@@ -784,8 +759,6 @@ def classify_job(job: Any) -> str:
         return "Talent Community"
     if getattr(job, "resume_target", "") == "robotics_research":
         return "Robotics Research"
-    if getattr(job, "resume_target", "") == "kospie_germany":
-        return "KOSPIE / Germany Engineering"
     explicit_targets = {
         "software_engineering": "Software Engineering",
         "embedded_firmware": "Embedded / Firmware",
@@ -941,7 +914,6 @@ def extract_job_requirements(job: Any) -> dict[str, list[str]]:
 def _headline(classification: str) -> str:
     suffixes = {
         "Hardware / Systems Integration": "Hardware/Software Integration | FPGA | Embedded Systems",
-        "KOSPIE / Germany Engineering": "Robotics | Embedded Systems | Digital Systems",
         "Robotics Research": "Robotics Research | Embedded Systems | Controls",
         "Embedded / Firmware": "Embedded Software | C/C++ | FreeRTOS",
         "Software Engineering": "C++ | Python | Software Development",
@@ -1794,9 +1766,6 @@ def generate_local_content(
         from app.services.resume_studio import generate_studio_content
         return generate_studio_content(job, profile)
     classification = classify_job(job)
-    if classification == "KOSPIE / Germany Engineering":
-        from app.services.kospie import generate_kospie_content
-        return generate_kospie_content(job, profile)
     if classification != "Talent Community":
         tailoring_plan = _scoped_tailoring_plan(
             job,
@@ -1842,13 +1811,13 @@ def generate_local_content(
         # ResumeProfile records are scoped and use TailoringPlan above.
         selected_projects = _select_projects(job, profile, classification, project_limit)
         if len(selected_projects) == 4 and classification != "Talent Community":
-            from app.services.kospie import kospie_project_assessment
+            from app.services.project_assessment import assess_project_evidence
             source = _profile_project_map(profile)[selected_projects[3]["name"]]
             evidence = {"name": "", "bullets": source.get("bullets", [])}
             for key in ("project_type", "scope_type", "status"):
                 if key in source:
                     evidence[key] = source[key]
-            assessment = kospie_project_assessment(evidence, [])
+            assessment = assess_project_evidence(evidence, [])
             if (
                 assessment["components"]["resume_value"] < 40
                 or (assessment["project_type"] == "laboratory_practice" and assessment["components"]["technical_depth"] < 75)
@@ -2149,10 +2118,6 @@ def generate_openai_content(
 def generate_structured_content(job: Any, profile: Any) -> TailoredResumeContent:
     if getattr(job, "portfolio_profile_id", None):
         return generate_local_content(job, profile)
-    # KOSPIE uses deterministic, evidence-only academic ranking. It remains
-    # available even when the global resume provider is configured as OpenAI.
-    if getattr(job, "resume_target", "") == "kospie_germany":
-        return generate_local_content(job, profile)
     if getattr(job, "application_type", "") == "TALENT_COMMUNITY":
         return generate_local_content(job, profile, project_limit=4)
     tailoring_plan = _scoped_tailoring_plan(job, profile, project_limit=4)
@@ -2235,95 +2200,11 @@ def _compile_latex_artifact(latex_source: str) -> tuple[bytes, int, float]:
         return pdf_bytes, page_count, round(usage, 1)
 
 
-def _has_sparse_second_page(pdf_bytes: bytes) -> bool:
-    """Identify a tiny spill, not a naturally substantial two-page CV."""
-
-    try:
-        from pypdf import PdfReader
-
-        reader = PdfReader(BytesIO(pdf_bytes))
-    except Exception:
-        # Test doubles and unexpected PDFs should keep the existing behavior.
-        return False
-    if len(reader.pages) != 2:
-        return False
-    second_page_text = sanitize_resume_text(reader.pages[1].extract_text() or "")
-    return len(second_page_text.split()) < 45
-
-
 def compile_latex(latex_source: str, max_pages: int = 1) -> bytes:
     pdf_bytes, page_count, _ = _compile_latex_artifact(latex_source)
     if not 1 <= page_count <= max_pages:
         raise RuntimeError(f"The generated resume must contain 1 to {max_pages} pages.")
     return pdf_bytes
-
-
-def fit_kospie_resume_to_two_pages(
-    content: TailoredResumeContent,
-    job: Any,
-    verified_profile: Any,
-    max_attempts: int = 16,
-) -> tuple[TailoredResumeContent, str, bytes, float]:
-    """Preserve a naturally strong one- or two-page academic CV; trim only overflow."""
-    fitted = deepcopy(content)
-    last_pdf = b""
-    last_latex = ""
-    last_usage = 0.0
-    last_page_count = 0
-    for _ in range(max_attempts):
-        validate_generated_resume(fitted, verified_profile, job)
-        last_latex = render_latex(fitted, verified_profile)
-        last_pdf, last_page_count, last_usage = _compile_latex_artifact(last_latex)
-        if last_page_count == 1:
-            fitted.quality_checks.one_page = last_page_count == 1
-            fitted.quality_checks.within_two_pages = True
-            return fitted, last_latex, last_pdf, last_usage
-        if last_page_count == 2 and not _has_sparse_second_page(last_pdf):
-            fitted.quality_checks.one_page = False
-            fitted.quality_checks.within_two_pages = True
-            return fitted, last_latex, last_pdf, last_usage
-        if last_page_count == 2:
-            # A nearly empty second page is accidental overflow. First reduce
-            # lower-priority metadata while preserving the strongest projects.
-            if _trim_lowest_priority_skill(fitted):
-                continue
-            if len(fitted.coursework) > 6:
-                fitted.coursework.pop()
-                _synchronize_plan_after_layout_adjustment(fitted)
-                continue
-            if len(fitted.projects) > 4:
-                fitted.projects.pop()
-                _synchronize_plan_after_layout_adjustment(fitted)
-                continue
-            fitted.quality_checks.one_page = False
-            fitted.quality_checks.within_two_pages = True
-            return fitted, last_latex, last_pdf, last_usage
-        if len(fitted.projects) > 4:
-            fitted.projects.pop()
-            _synchronize_plan_after_layout_adjustment(fitted)
-            continue
-        reduced = False
-        for project in reversed(fitted.projects):
-            if len(project.bullets) > 2:
-                project.bullets = project.bullets[:2]
-                reduced = True
-                break
-        if reduced:
-            continue
-        if len(fitted.coursework) > 6:
-            fitted.coursework.pop()
-            _synchronize_plan_after_layout_adjustment(fitted)
-            continue
-        if _trim_lowest_priority_skill(fitted):
-            continue
-        if fitted.experience:
-            fitted.experience = fitted.experience[:-1]
-            _synchronize_plan_after_layout_adjustment(fitted)
-            continue
-        break
-    raise RuntimeError(
-        f"KOSPIE resume fitting exceeded the two-page maximum ({last_page_count} pages)."
-    )
 
 
 def _trim_lowest_priority_skill(content: TailoredResumeContent) -> bool:

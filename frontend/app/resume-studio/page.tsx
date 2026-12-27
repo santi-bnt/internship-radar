@@ -207,7 +207,7 @@ export default function ResumeStudioPage() {
         <div className="section-heading"><div><p className="eyebrow">Evidence, not keyword count</p><h2>Projects selected for this CV</h2></div></div>
         <p>The portfolio balances relevance, depth, scope, integration, ownership, outcomes and differentiation. Short classroom exercises receive a penalty; repeated capabilities add less value.</p>
         <div className="studio-project-list">{analysis.projects.filter((item) => item.selected).map((item) => <article key={item.name}>
-          <div className="kospie-status-row"><h3>{item.name}</h3><span>{item.score}/100 · Portfolio value</span></div>
+          <div className="studio-project-heading"><h3>{item.name}</h3><span>{item.score}/100 · Portfolio value</span></div>
           <p className="studio-note">{item.project_type.replaceAll("_", " ")} · {item.domains.join(" · ")}</p>
           <dl className="studio-dimensions">{Object.entries(analysis.weights).map(([key, weight]) => <div key={key}><dt>{dimensionLabels[key]} · {Math.round(weight * 100)}%</dt><dd>{item.components[key]}/100</dd></div>)}</dl>
           <ul>{item.reasons.map((reason) => <li key={reason}>{reason}</li>)}</ul>

@@ -22,7 +22,7 @@ The official schema includes `20261101_32` (candidate-owned opportunity metadata
 
 ## Resumes
 
-Role views reuse one project's stored evidence. Planned work cannot contribute implemented evidence. New one-page exports can trial verified project details and relevant coursework when rendered space permits, rolling back optional expansions on overflow or compiler failure. Existing versions are never rewritten. KOSPIE now preserves valid stored live URLs. Ranking explanations use each project's own scores.
+Role views reuse one project's stored evidence. Planned work cannot contribute implemented evidence. New one-page exports can trial verified project details and relevant coursework when rendered space permits, rolling back optional expansions on overflow or compiler failure. Existing versions are never rewritten. Ranking explanations use each project's own scores.
 
 Synthetic profile data is demonstration material, never evidence for a real candidate. Configure your own verified profile before generating a real CV. No personal project datasets, including Satzivo, are bundled into the public edition.
 

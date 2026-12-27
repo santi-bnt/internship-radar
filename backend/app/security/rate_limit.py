@@ -33,7 +33,7 @@ def sensitive_operation(path: str, method: str) -> RateLimitRule | None:
     if method == "POST" and (
         re.fullmatch(r"/api/jobs/\d+/resume/generate", path)
         or re.fullmatch(r"/api/talent-communities/[a-z0-9-]+/resumes", path)
-        or path in {"/api/resume-studio/resumes", "/api/best-resume/versions", "/api/kospie/resumes"}
+        or path in {"/api/resume-studio/resumes", "/api/best-resume/versions"}
     ):
         return RateLimitRule("resume", settings.resume_generation_limit_per_hour, 3600)
     if method == "POST" and re.fullmatch(r"/api/talent-communities/[a-z0-9-]+/preview", path):

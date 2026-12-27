@@ -24,7 +24,7 @@ export function sensitiveOperation(pathname: string, method: string): RateLimitR
   ) {
     return { key: "search", limit: 5, windowMs: 60 * 60 * 1000 };
   }
-  if (method === "POST" && (/\/api\/jobs\/\d+\/resume\/generate$/.test(pathname) || /^\/api\/talent-communities\/[a-z0-9-]+\/resumes$/.test(pathname) || ["/api/resume-studio/resumes", "/api/kospie/resumes"].includes(pathname))) {
+  if (method === "POST" && (/\/api\/jobs\/\d+\/resume\/generate$/.test(pathname) || /^\/api\/talent-communities\/[a-z0-9-]+\/resumes$/.test(pathname) || ["/api/resume-studio/resumes"].includes(pathname))) {
     return { key: "resume", limit: resumeGenerationLimit, windowMs: 60 * 60 * 1000 };
   }
   if (method === "POST" && /^\/api\/talent-communities\/[a-z0-9-]+\/preview$/.test(pathname)) {

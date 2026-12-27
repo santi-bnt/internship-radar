@@ -146,14 +146,16 @@ def test_catalog_sync_manual_dispatch_does_not_enable_scheduled_or_legacy_jobs()
     assert "if: inputs.task == 'catalog_sync'" not in legacy.group("body")
 
 
-def test_memory_soak_workflow_is_manual_gated_and_uses_disposable_postgres_only():
+def test_memory_soak_workflow_runs_pr_smoke_and_keeps_manual_full_mode_isolated():
     workflow = (ROOT / ".github/workflows/render-free-memory-soak.yml").read_text(encoding="utf-8-sig")
     assert "  schedule:" not in workflow
     assert "  push:" not in workflow
-    assert "  pull_request:" not in workflow
+    assert "  pull_request:" in workflow
     assert "workflow_dispatch:" in workflow
     assert 'options: ["no", "yes"]' in workflow
     assert "inputs.confirm_isolated_postgres == 'yes'" in workflow
+    assert "github.event_name == 'pull_request' || inputs.confirm_isolated_postgres == 'yes'" in workflow
+    assert "github.event_name == 'pull_request' && 'smoke' || inputs.test_mode" in workflow
     assert "image: postgres:16" in workflow
     assert "--memory=512m" in (ROOT / "backend/scripts/render_memory_soak.py").read_text(encoding="utf-8")
     assert "host.docker.internal:5432/postgres" in (ROOT / "backend/scripts/render_memory_soak.py").read_text(encoding="utf-8")
