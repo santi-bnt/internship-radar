@@ -694,7 +694,7 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
             incremental_output = run([
                 "docker", "exec", "--workdir", "/app", BACKEND_NAME,
                 "python", "-m", "scripts.process_public_opportunity_evaluations",
-                "--batch-size", "10", "--max-batches", "1", "--no-enqueue",
+            "--batch-size", "10", "--max-batches", "1", "--enqueue-max-jobs", "2",
             ])
             incremental_result = json.loads(incremental_output)
             if incremental_result.get("completed") != 2 or incremental_result.get("failed"):
