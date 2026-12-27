@@ -72,7 +72,7 @@ jobs:
           --image internship-radar-memory-soak
           --mode "${{ github.event_name == 'pull_request' && 'smoke' || inputs.test_mode }}"
           --sizes 1412,5000,10000
-          --soak-minutes "${{ inputs.soak_minutes }}"
+          --soak-minutes "${{ github.event_name == 'pull_request' && '30' || inputs.soak_minutes }}"
           --report memory-soak-results.json
       - name: Upload synthetic metrics report
         if: ${{ always() }}

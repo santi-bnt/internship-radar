@@ -386,6 +386,7 @@ def test_soak_workflow_exposes_manual_smoke_without_schedules():
     assert "  schedule:" not in workflow_source
     assert workflow["jobs"]["isolated-postgres-and-512m-container"]["if"] == "${{ github.event_name == 'pull_request' || inputs.confirm_isolated_postgres == 'yes' }}"
     assert "github.event_name == 'pull_request' && 'smoke' || inputs.test_mode" in workflow_source
+    assert "github.event_name == 'pull_request' && '30' || inputs.soak_minutes" in workflow_source
     inputs = workflow["on"]["workflow_dispatch"]["inputs"]
     assert inputs["confirm_isolated_postgres"]["default"] == "no"
     assert inputs["test_mode"]["options"] == ["smoke", "full"]
