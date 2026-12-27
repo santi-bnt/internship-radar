@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from app.schemas.api import TailoredResumeContent
-from app.services.kospie import kospie_project_assessment, project_engineering_domains
+from app.services.project_assessment import assess_project_evidence, project_engineering_domains
 from app.services.language_evidence import resume_language_lines
 from app.services.resume_generation import (
     _canonical_education, _item_value, _project_bullets, _valid_url,
@@ -95,7 +95,7 @@ def rank_studio_projects(profile: Any, profile_id: str, limit: int = 4) -> list[
         for key in ("project_type", "scope_type", "status"):
             if key in item:
                 evidence[key] = item[key]
-        assessment = kospie_project_assessment(evidence, [])
+        assessment = assess_project_evidence(evidence, [])
         assessment["name"] = name
         assessment["domains"] = project_engineering_domains(role_view)
         components = assessment["components"]

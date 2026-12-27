@@ -511,7 +511,7 @@ export type ApplicationSessionStatus =
 export interface ApplicationSession {
   id: number;
   job_id: number | null;
-  application_type: "STANDARD_JOB" | "TALENT_COMMUNITY" | "KOSPIE_PROGRAM";
+  application_type: string;
   company_id: string | null;
   company: string;
   portal_type: string;
@@ -667,7 +667,7 @@ export interface ResumeSkillMatch {
 export interface GeneratedResume {
   id: number;
   job_id: number | null;
-  application_type: "STANDARD_JOB" | "TALENT_COMMUNITY" | "KOSPIE_PROGRAM" | "PROFILE_PORTFOLIO" | "BEST_RESUME";
+  application_type: string;
   company_id: string | null;
   company_profile?: Record<string, unknown>;
   company: string;
@@ -675,7 +675,7 @@ export interface GeneratedResume {
   version: number;
   status: "pending" | "queued" | "generating" | "compiled" | "failed" | "failed_retryable";
   target_role: string;
-  resume_target: "recommended" | "software_engineering" | "embedded_firmware" | "electrical_validation" | "hardware_engineering" | "robotics_research" | "talent_community" | "kospie_germany" | "best_resume";
+  resume_target: string;
   tailored_content_json: Record<string, unknown>;
   latex_source: string;
   match_score: number;
@@ -726,45 +726,6 @@ export interface LanguageCredential {
   verified: boolean;
 }
 
-export interface KospieProfile {
-  owner_user_id: string;
-  program_name: string;
-  organization: string;
-  program_type: string;
-  selected_universities_json: [string, string, string];
-  primary_interests_json: string[];
-  created_at: string;
-  updated_at: string;
-}
-
-export interface KospieAnalysis {
-  academic_strengths: string[];
-  technical_strengths: string[];
-  recommended_projects: Array<{
-    name: string;
-    match: number;
-    why: string;
-    reasons: string[];
-    domains: string[];
-    selected: boolean;
-    rank: number;
-    project_type: "complete_project" | "focused_technical_exercise" | "laboratory_practice";
-    depth_evidence: string[];
-    subsystems: string[];
-    capabilities: string[];
-    components: Record<string, number>;
-  }>;
-  recommended_skills: string[];
-  recommended_coursework: {
-    strong: Array<{ name: string; institution?: string }>;
-    relevant: Array<{ name: string; institution?: string }>;
-  };
-  language_status: Array<Record<string, string>>;
-  eligibility: Array<Record<string, string>>;
-  selected_universities: string[];
-  primary_interests: string[];
-}
-
 export interface ResumeStudioProfile {
   id: string;
   label: string;
@@ -791,13 +752,4 @@ export interface ResumeStudioAnalysis {
     reasons: string[];
     components: Record<string, number>;
   }>;
-}
-
-export interface KospieResumeContent {
-  projects?: Array<{ name: string; technologies: string[]; relevance_score: number }>;
-  coursework?: Array<{ name: string; institution?: string }>;
-  language_verification?: Array<Record<string, string>>;
-  program_eligibility?: Array<Record<string, string>>;
-  why_this_version?: string[];
-  quality_checks?: { one_page?: boolean; within_two_pages?: boolean };
 }

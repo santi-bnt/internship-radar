@@ -27,10 +27,8 @@ BACKEND_NAME = "internship-radar-memory-soak"
 BASE_URL = "http://127.0.0.1:18080"
 OWNER_A = "memory-soak-owner-a"
 OWNER_B = "memory-soak-owner-b"
-OWNER_KOSPIE = "memory-soak-kospie-owner"
 EMAIL_A = "memory-a@example.test"
 EMAIL_B = "memory-b@example.test"
-EMAIL_KOSPIE = "memory-kospie@example.test"
 TEST_SECRET = "isolated-memory-soak-signing-secret"
 TEST_INTERNAL_SECRET = "isolated-memory-soak-internal-secret"
 TEST_TOKEN_TTL_SECONDS = 90
@@ -130,46 +128,6 @@ def synthetic_resume_studio_projects() -> list[dict]:
     ]
 
 
-def synthetic_kospie_profile() -> tuple[UserProfile, ResumeProfile]:
-    skills = ["FreeRTOS", "Microcontrollers", "Robotics", "Python", "C++", "Verilog", "FPGA", "UART"]
-    profile, resume = synthetic_profile(OWNER_KOSPIE, skills=skills)
-    resume.projects_json = [
-        {
-            "name": "Synthetic Embedded Controller",
-            "technologies": ["FreeRTOS", "Microcontrollers", "C++"],
-            "bullets": [
-                "Implemented a synthetic task scheduler that coordinated sensor acquisition and actuator updates under repeatable timing constraints.",
-                "Validated scheduled control behavior in an isolated fixture using deterministic signals and recorded timing measurements for every test cycle.",
-            ],
-        },
-        {
-            "name": "Synthetic Telemetry Gateway",
-            "technologies": ["Microcontrollers", "UART", "Python"],
-            "bullets": [
-                "Built a synthetic telemetry bridge that framed controller messages, logged sensor samples, and retried dropped packets through a serial interface.",
-                "Tested error recovery with malformed frames and verified deterministic delivery behavior using repeatable isolated benchmark inputs.",
-            ],
-        },
-        {
-            "name": "Synthetic FPGA Interface",
-            "technologies": ["FPGA", "Verilog", "UART"],
-            "bullets": [
-                "Designed a synthetic FPGA register interface in Verilog to expose actuator commands, sensor status, and configuration values to software.",
-                "Validated interface transactions with a deterministic testbench covering read, write, reset, and invalid address behavior.",
-            ],
-        },
-        {
-            "name": "Synthetic Robotics Control Platform",
-            "technologies": ["Robotics", "C++", "Python"],
-            "bullets": [
-                "Integrated simulated sensor and actuator modules into a control platform with safe command bounds and reproducible state transitions.",
-                "Measured system repeatability across control cycles using generated inputs and recorded outcomes in synthetic benchmark logs.",
-            ],
-        },
-    ]
-    return profile, resume
-
-
 def seed_database(size: int) -> dict[str, int]:
     reset_database_schema()
     Base.metadata.create_all(engine)
@@ -216,20 +174,16 @@ def seed_database(size: int) -> dict[str, int]:
         for item in resume_studio_projects
     ]
     profile_b, resume_b = synthetic_profile(OWNER_B, skills=["Music History"])
-    profile_kospie, resume_kospie = synthetic_kospie_profile()
     from sqlalchemy.orm import Session
 
     with Session(engine) as db:
         db.add_all([
             AuthorizedAccount(user_id=OWNER_A, email=EMAIL_A, provider="google", is_active=True),
             AuthorizedAccount(user_id=OWNER_B, email=EMAIL_B, provider="google", is_active=True),
-            AuthorizedAccount(user_id=OWNER_KOSPIE, email=EMAIL_KOSPIE, provider="google", is_active=True),
             profile_a,
             profile_b,
-            profile_kospie,
             resume_a,
             resume_b,
-            resume_kospie,
         ])
         db.add_all(rows)
         db.flush()
@@ -263,7 +217,7 @@ def start_backend(image: str, report: dict | None = None) -> None:
         "-e", f"USER_IDENTITY_SIGNING_SECRET={TEST_SECRET}",
         "-e", f"PRIMARY_USER_ID={OWNER_A}",
         "-e", f"AUTHORIZED_USER_EMAILS={EMAIL_A},{EMAIL_B}",
-        "-e", f'CANDIDATE_ACCOUNT_IDS={{"{EMAIL_B}":"{OWNER_B}","{EMAIL_KOSPIE}":"{OWNER_KOSPIE}"}}',
+        "-e", f'CANDIDATE_ACCOUNT_IDS={{"{EMAIL_B}":"{OWNER_B}"}}',
         "-e", "SCHEDULER_ENABLED=false", "-e", "SEARCH_SCHEDULER_ENABLED=false",
         "-e", "LOCAL_DEVELOPMENT_MODE=false", "-e", "RESUME_GENERATION_GLOBAL_CONCURRENCY=1",
         image,
@@ -453,7 +407,7 @@ def capture_container_diagnostics(report: dict, phase: str) -> None:
 
 def safe_error(exc: Exception) -> dict[str, str]:
     message = str(exc)[:2000]
-    for value in (TEST_SECRET, TEST_INTERNAL_SECRET, EMAIL_A, EMAIL_B, EMAIL_KOSPIE, OWNER_A, OWNER_B, OWNER_KOSPIE):
+    for value in (TEST_SECRET, TEST_INTERNAL_SECRET, EMAIL_A, EMAIL_B, OWNER_A, OWNER_B):
         message = message.replace(value, "[redacted]")
     message = re.sub(
         r"(?i)(postgres(?:ql)?(?:\+[a-z0-9_]+)?://)[^\s/@]+:[^\s/@]+@",
@@ -500,7 +454,7 @@ def timeout_for(method: str, path: str) -> httpx.Timeout:
     route = route_name(path)
     method = method.upper()
     if route in {"/api/stats", "/api/opportunities/page", "/api/resume-studio/analysis",
-                 "/api/best-resume/analysis", "/api/kospie/analyze"}:
+                 "/api/best-resume/analysis"}:
         return SCORING_TIMEOUT
     if method == "POST" and route in {"/api/resume-studio/resumes", "/api/best-resume/versions"}:
         return DOCUMENT_TIMEOUT
@@ -799,11 +753,7 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
             response, _ = request(client, path, identity_headers(EMAIL_A, OWNER_A), report=report)
             if response.status_code != 200:
                 raise RuntimeError(f"Synthetic user feature probe failed for {path.split('?')[0]} with {response.status_code}.")
-        kospie, _ = request(client, "/api/kospie/analyze", identity_headers(EMAIL_KOSPIE, OWNER_KOSPIE), method="POST", report=report)
-        if kospie.status_code != 200:
-            detail = report.get("requests", [{}])[-1].get("error_detail", "unavailable")
-            raise RuntimeError(f"Synthetic KOSPIE analysis failed with {kospie.status_code}: {detail}")
-        results["resume_studio_best_resume_kospie_applications"] = "passed"
+        results["resume_studio_best_resume_applications"] = "passed"
         if size == 1412:
             studio, _ = request(client, "/api/resume-studio/resumes", identity_headers(EMAIL_A, OWNER_A), method="POST", report=report)
             studio_pdf_url = studio.json().get("pdf_url") if studio.status_code == 200 else None

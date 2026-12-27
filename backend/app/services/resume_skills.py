@@ -100,13 +100,6 @@ ROLE_SKILL_PRIORITIES: dict[str, tuple[str, ...]] = {
         "Hardware/Software Integration", "Embedded Systems", "Microcontrollers",
         "UART", "PWM", "GPIO", "Hardware Debugging", "Testing", "C", "C++", "Git",
     ),
-    "KOSPIE / Germany Engineering": (
-        "C", "C++", "Python", "Embedded Systems", "Microcontrollers", "FreeRTOS",
-        "Robotics", "Controls", "Hardware/Software Integration", "FPGA", "Verilog",
-        "SystemVerilog", "Digital Logic", "Digital Design", "UART", "I2C", "SPI",
-        "PWM", "Computer Vision", "Electronics", "Hardware Debugging", "Testing",
-        "Linux", "Git", "GitHub",
-    ),
     "Robotics Research": (
         "C", "C++", "Python", "Robotics", "Controls", "Embedded Systems",
         "Microcontrollers", "FreeRTOS", "ESP32", "FRDM-KL25Z", "Raspberry Pi",
@@ -368,7 +361,7 @@ def _display_category(skill: str, classification: str) -> str:
             "Languages": "Languages", "Backend / Web": "Backend / Web",
             "Development": "Development", "Debug & Validation": "Development",
         }.get(base, "Tools")
-    if classification in {"Robotics / Controls", "Talent Community", "KOSPIE / Germany Engineering"}:
+    if classification in {"Robotics / Controls", "Talent Community"}:
         return {
             "Languages": "Programming", "Embedded / Systems": "Embedded Systems",
             "Hardware": "Digital Systems & Hardware", "Debug & Validation": "Engineering Tools",

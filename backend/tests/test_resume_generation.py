@@ -619,7 +619,6 @@ def test_every_resume_target_uses_projects_as_the_section_heading():
     for application_type, classification in (
         ("STANDARD_JOB", "Software Engineering"),
         ("TALENT_COMMUNITY", "Talent Community"),
-        ("KOSPIE_PROGRAM", "KOSPIE / Germany Engineering"),
         ("STANDARD_JOB", "Robotics Research"),
     ):
         content = base_content.model_copy(deep=True)

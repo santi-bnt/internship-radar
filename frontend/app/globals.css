@@ -949,21 +949,6 @@ tbody tr:hover {
 .resume-skill-match-list h3, .resume-skill-match-list p { margin: 0 0 5px; }
 .resume-skill-match-list article span, .resume-skill-match-list small { color: var(--muted); font-size: 11px; }
 .resume-skill-verification { display: flex; align-items: center; gap: 7px; padding: 10px 12px; color: var(--green); background: var(--green-soft); border-radius: 9px; font-size: 12px; font-weight: 700; }
-.kospie-context { margin-bottom: 18px; }
-.kospie-universities { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.kospie-interest-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 12px 0 18px; }
-.kospie-analysis-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
-.kospie-analysis-panel { border: 1px solid var(--border); border-radius: 12px; padding: 16px; background: var(--panel); }
-.kospie-analysis-panel > h3 { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; }
-.kospie-analysis-panel ul { margin: 8px 0 0; padding-left: 20px; }
-.kospie-analysis-panel article { padding: 10px 0; border-top: 1px solid var(--border); }
-.kospie-analysis-panel article:first-of-type { border-top: 0; }
-.kospie-analysis-panel article p, .kospie-analysis-panel article small { display: block; margin: 5px 0 0; color: var(--muted); }
-.kospie-status-row { display: flex; justify-content: space-between; gap: 12px; }
-.kospie-status-row span { color: var(--green); font-size: 12px; font-weight: 800; }
-.kospie-why-list { display: grid; gap: 10px; margin: 0; padding-left: 22px; }
-.kospie-project-reasons { display: grid; gap: 5px; margin: 8px 0 0; padding-left: 20px; color: var(--muted); font-size: 0.82rem; }
-.kospie-history { margin-top: 18px; }
 .studio-profile-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; margin-bottom: 20px; }
 .studio-profile-card { display: grid; align-content: start; gap: 10px; text-align: left; padding: 18px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); color: var(--ink); cursor: pointer; }
 .studio-profile-card.selected { border-color: var(--green); background: var(--green-soft); }
@@ -973,6 +958,8 @@ tbody tr:hover {
 .studio-project-list { display: grid; gap: 16px; }
 .studio-project-list article, .studio-alternatives article { padding: 18px; border: 1px solid var(--line); border-radius: 12px; }
 .studio-project-list h3 { margin: 0; }
+.studio-project-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.studio-project-heading span { color: var(--green); font-size: 12px; font-weight: 800; }
 .studio-project-list ul, .studio-alternatives ul { padding-left: 20px; color: var(--muted); font-size: 13px; line-height: 1.65; }
 .studio-dimensions { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin: 14px 0; }
 .studio-dimensions div { padding: 9px; background: var(--canvas); border-radius: 8px; }
@@ -983,7 +970,6 @@ tbody tr:hover {
 @media (max-width: 900px) {
   .studio-profile-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .studio-dimensions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .kospie-universities, .kospie-interest-grid, .kospie-analysis-grid { grid-template-columns: 1fr; }
   .language-credential-row { grid-template-columns: 1fr 1fr; }
 }
 @media (max-width: 800px) {

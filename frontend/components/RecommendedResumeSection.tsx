@@ -7,7 +7,7 @@ import { ApiError, api, backendAssetUrl, formatDate } from "@/lib/api";
 import type { GeneratedResume, Job, ResearchOpportunityAnalysis } from "@/lib/types";
 
 type Tab = "pdf" | "skills" | "changes" | "keywords" | "latex";
-type ResumeTarget = "recommended" | "software_engineering" | "embedded_firmware" | "electrical_validation" | "hardware_engineering" | "robotics_research" | "kospie_germany";
+type ResumeTarget = "recommended" | "software_engineering" | "embedded_firmware" | "electrical_validation" | "hardware_engineering" | "robotics_research";
 
 export default function RecommendedResumeSection({ job }: { job: Job }) {
   const activeJobId = useRef(job.id);
@@ -90,10 +90,6 @@ export default function RecommendedResumeSection({ job }: { job: Job }) {
 
   async function generate(regenerate = false) {
     if (!canGenerate) return;
-    if (resumeTarget === "kospie_germany") {
-      window.location.assign("/kospie");
-      return;
-    }
     const generationJobId = job.id;
     setGenerating(true);
     setError("");
@@ -153,14 +149,10 @@ export default function RecommendedResumeSection({ job }: { job: Job }) {
             <option value="electrical_validation">Electrical Validation</option>
             <option value="hardware_engineering">Hardware / Systems Integration</option>
             <option value="robotics_research">Robotics Research</option>
-            <option value="kospie_germany">KOSPIE / Germany Engineering</option>
           </select>
         </label>
         {resumeTarget === "robotics_research" && (
           <p className="notice">Optimizes projects, skills, and wording for university laboratories, visiting research internships, and robotics research opportunities.</p>
-        )}
-        {resumeTarget === "kospie_germany" && (
-          <p className="notice">KOSPIE uses a dedicated academic workflow with exactly three selected German universities and a separate eligibility checklist.</p>
         )}
         {researchAnalysisPanel}
         <div className="resume-empty-icon"><Sparkles size={24} /></div>
@@ -170,7 +162,7 @@ export default function RecommendedResumeSection({ job }: { job: Job }) {
           <div className="notice">Resume generation is unavailable for {job.status.replaceAll("_", " ")} jobs.</div>
         ) : generating || resume?.status === "queued" || resume?.status === "generating" ? <div className="resume-spinner" aria-label="Generating resume" /> : (
           <button className="button primary" onClick={() => void generate()}>
-            <FileText size={16} /> {resumeTarget === "kospie_germany" ? "Open KOSPIE Workspace" : "Generate Resume"}
+            <FileText size={16} /> Generate Resume
           </button>
         )}
         <small>Only verified information from your profile will be used.</small>
@@ -192,11 +184,9 @@ export default function RecommendedResumeSection({ job }: { job: Job }) {
           <option value="electrical_validation">Electrical Validation</option>
           <option value="hardware_engineering">Hardware / Systems Integration</option>
           <option value="robotics_research">Robotics Research</option>
-          <option value="kospie_germany">KOSPIE / Germany Engineering</option>
         </select>
       </label>
       {resumeTarget === "robotics_research" && <p className="notice">Academic-audience ranking uses only verified profile evidence.</p>}
-      {resumeTarget === "kospie_germany" && <p className="notice">Use Regenerate to open the KOSPIE workspace and configure its three university targets.</p>}
       {researchAnalysisPanel}
       <div className="resume-header">
         <div>

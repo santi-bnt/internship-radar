@@ -35,7 +35,6 @@ from app.models import (
     Job,
     JobAnalysis,
     PublicOpportunity,
-    KospieProfile,
     Notification,
     UserProfile,
     ResumeProfile,
@@ -91,9 +90,6 @@ from app.schemas.api import (
     ManualJobCreate,
     ResearchOpportunityCreate,
     ResearchOpportunityAnalysisRead,
-    KospieAnalysisRead,
-    KospieProfilePayload,
-    KospieProfileRead,
     VerifiedSkillGroupRead,
     TargetCompanyPayload,
     TargetCompanyRead,
@@ -181,12 +177,6 @@ from app.services.best_resume import (
     best_resume_profile_snapshot,
     build_best_resume_job,
     build_best_resume_plan,
-)
-from app.services.kospie import (
-    DEFAULT_INTERESTS,
-    DEFAULT_UNIVERSITIES,
-    analyze_kospie_profile,
-    build_kospie_job,
 )
 from app.services.language_evidence import (
     canonical_language_credentials,
@@ -984,20 +974,6 @@ def update_application_profile(
     return profile
 
 
-def _get_or_create_kospie_profile(db: Session, user_id: str) -> KospieProfile:
-    profile = db.scalar(select(KospieProfile).where(KospieProfile.owner_user_id == user_id))
-    if profile is None:
-        profile = KospieProfile(
-            owner_user_id=user_id,
-            selected_universities_json=list(DEFAULT_UNIVERSITIES),
-            primary_interests_json=list(DEFAULT_INTERESTS),
-        )
-        db.add(profile)
-        db.commit()
-        db.refresh(profile)
-    return profile
-
-
 def _studio_candidate(db: Session, user_id: str, profile_id: str) -> ResumeProfile:
     try:
         studio_config(profile_id)
@@ -1211,123 +1187,6 @@ def generate_best_resume_version(
     )
     db.refresh(record)
     return resume_read(record).model_copy(update={"is_stale": False})
-
-
-@app.get("/api/kospie/profile", response_model=KospieProfileRead)
-def get_kospie_profile(
-    user_id: str = Depends(require_private_api),
-    db: Session = Depends(get_db),
-) -> KospieProfile:
-    return _get_or_create_kospie_profile(db, user_id)
-
-
-@app.put("/api/kospie/profile", response_model=KospieProfileRead)
-def update_kospie_profile(
-    payload: KospieProfilePayload,
-    user_id: str = Depends(require_private_api),
-    db: Session = Depends(get_db),
-) -> KospieProfile:
-    profile = _get_or_create_kospie_profile(db, user_id)
-    profile.selected_universities_json = payload.selected_universities_json
-    profile.primary_interests_json = payload.primary_interests_json
-    db.commit()
-    db.refresh(profile)
-    return profile
-
-
-@app.post("/api/kospie/analyze", response_model=KospieAnalysisRead)
-def analyze_kospie(
-    user_id: str = Depends(require_private_api),
-    db: Session = Depends(get_db),
-) -> KospieAnalysisRead:
-    resume_profile = db.scalar(select(ResumeProfile).where(ResumeProfile.user_id == user_id))
-    if not resume_profile or not resume_profile.education_json:
-        raise HTTPException(status_code=422, detail="Complete Resume Profile before KOSPIE analysis.")
-    candidate = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == user_id))
-    config = _get_or_create_kospie_profile(db, user_id)
-    try:
-        return KospieAnalysisRead.model_validate(analyze_kospie_profile(resume_profile, candidate, config))
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-
-@app.post("/api/kospie/resumes", response_model=GeneratedResumeRead)
-def generate_kospie_resume(
-    user_id: str = Depends(require_private_api),
-    db: Session = Depends(get_db),
-) -> GeneratedResumeRead:
-    resume_profile = db.scalar(select(ResumeProfile).where(ResumeProfile.user_id == user_id))
-    if not resume_profile or not resume_profile.full_name or not resume_profile.education_json:
-        raise HTTPException(status_code=422, detail="Complete Resume Profile before generating a KOSPIE CV.")
-    candidate = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == user_id))
-    config = _get_or_create_kospie_profile(db, user_id)
-    latest_version = db.scalar(select(func.max(GeneratedResume.version)).where(
-        GeneratedResume.user_id == user_id,
-        GeneratedResume.company_id == "kospie-daad",
-    )) or 0
-    record = GeneratedResume(
-        user_id=user_id, job_id=None, application_type="KOSPIE_PROGRAM",
-        company_id="kospie-daad", company=config.organization,
-        company_profile={
-            "program_name": config.program_name,
-            "organization": config.organization,
-            "program_type": config.program_type,
-            "selected_universities": list(config.selected_universities_json),
-            "primary_interests": list(config.primary_interests_json),
-        },
-        target_role_categories=list(config.primary_interests_json), version=latest_version + 1,
-        status="generating", target_role="KOSPIE 2027-2028 Engineering CV",
-        resume_target="kospie_germany", content_hash="pending", generation_model="local",
-    )
-    db.add(record)
-    db.commit()
-    db.refresh(record)
-    try:
-        job = build_kospie_job(config, resume_profile, candidate)
-        content, latex_source, pdf_bytes = generate_resume(job, resume_profile, record.id)
-        analysis = analyze_kospie_profile(resume_profile, candidate, config)
-        content.program_eligibility = analysis["eligibility"]
-        record.status = "compiled"
-        record.tailored_content_json = content.model_dump()
-        record.latex_source = latex_source
-        record.compiled_pdf = pdf_bytes
-        record.compiled_pdf_at = datetime.now(timezone.utc)
-        record.match_score = content.match_score
-        record.keywords_json = {
-            "included": content.keywords_used, "supported_not_included": [],
-            "missing": [], "refused": [],
-        }
-        record.changes_json = [item.model_dump() for item in content.changes]
-        record.warnings_json = content.warnings
-        record.selected_skills = content.selected_skills
-        record.skill_categories = [group.model_dump() for group in content.skill_categories]
-        record.job_skill_matches = [item.model_dump() for item in content.job_skill_matches]
-        record.skill_verification = content.skill_verification.model_dump()
-        record.content_hash = content_hash(content, latex_source)
-        record.generation_error = None
-        db.commit()
-        db.refresh(record)
-        return resume_read(record)
-    except Exception as exc:
-        record.status = "failed"
-        record.generation_error = str(exc)[:1200]
-        db.commit()
-        if isinstance(exc, (RuntimeError, ValueError)):
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        raise HTTPException(status_code=502, detail="KOSPIE CV generation failed.") from exc
-
-
-@app.get("/api/kospie/resumes", response_model=list[GeneratedResumeRead])
-def list_kospie_resumes(
-    user_id: str = Depends(require_private_api),
-    db: Session = Depends(get_db),
-) -> list[GeneratedResumeRead]:
-    resumes = db.scalars(select(GeneratedResume).where(
-        GeneratedResume.user_id == user_id,
-        GeneratedResume.company_id == "kospie-daad",
-        GeneratedResume.resume_target == "kospie_germany",
-    ).order_by(GeneratedResume.version.desc())).all()
-    return [resume_read(item) for item in resumes]
 
 
 @app.get("/api/ai-settings", response_model=AISettingsRead)
@@ -2860,11 +2719,6 @@ def generate_job_resume(
     user_id: str = Depends(require_private_api),
     db: Session = Depends(get_db),
 ) -> GeneratedResumeRead:
-    if payload.resume_target == "kospie_germany":
-        raise HTTPException(
-            status_code=409,
-            detail="Use the KOSPIE program workspace to select three universities and generate this CV.",
-        )
     job = db.scalar(select(Job).where(
         Job.id == job_id,
         Job.owner_user_id == user_id,
@@ -3032,10 +2886,12 @@ def generated_resume_pdf(
         # Backfill immutable artifacts from versions generated before PDF
         # persistence. Every subsequent preview/download is cache-only.
         try:
-            pdf = (
-                compile_latex(resume.latex_source, max_pages=2)
-                if resume.resume_target == "kospie_germany"
-                else compile_latex(resume.latex_source)
+            # Previously saved standalone versions may use a two-page layout.
+            # Keep their read-only artifact recovery compatible after removing
+            # the retired program generator.
+            pdf = compile_latex(
+                resume.latex_source,
+                max_pages=2 if resume.job_id is None else 1,
             )
         except RuntimeError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -3080,11 +2936,7 @@ def generated_resume_tex(
     degree = ""
     if profile and profile.education_json and isinstance(profile.education_json[0], dict):
         degree = profile.education_json[0].get("degree", "")
-    filename = (
-        sanitize_filename(f"{name}_KOSPIE_DAAD_CV")
-        if resume.resume_target == "kospie_germany"
-        else sanitize_filename(f"{name}_{degree}_{resume.target_role}_Resume")
-    )
+    filename = sanitize_filename(f"{name}_{degree}_{resume.target_role}_Resume")
     return Response(
         content=resume.latex_source,
         media_type="text/plain",

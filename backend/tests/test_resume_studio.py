@@ -10,7 +10,7 @@ from app.services.cuty_project import CUTY_PROJECT
 from app.security.identity import JOSHUA_EMAIL, JOSHUA_USER_ID
 from app.security.rate_limit import sensitive_operation
 from conftest import security_headers
-from test_kospie_resumes import candidate
+from resume_profile_fixtures import candidate
 
 
 @pytest.mark.parametrize("profile_id", STUDIO_PROFILES)

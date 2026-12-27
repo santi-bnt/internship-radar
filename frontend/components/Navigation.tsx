@@ -27,7 +27,6 @@ const links = [
   { href: "/applications", label: "Applications", icon: Send },
   { href: "/resume-studio", label: "Resume Studio", icon: FileText },
   { href: "/talent-communities", label: "Talent Communities", icon: Building2 },
-  { href: "/kospie", label: "KOSPIE CV", icon: FileText },
   { href: "/profile", label: "Profile", icon: UserRound },
   { href: "/sources", label: "Sources", icon: Building2 },
   { href: "/settings", label: "Settings", icon: Settings },
