@@ -135,6 +135,7 @@ def snapshot(db: Session, job: Job, now: datetime | None = None, record=UNLOADED
         data["fit_score"] = None
         data["fit_reasons"] = [data.get("compatibility_notes") or "Partial match; no calibrated compatibility percentage is available."]
     data.pop("status_updated_at", None)
+    data["application_status"] = latest.status if latest else None
     data.update(id=job.id, created_at=utc(job.first_seen_at).isoformat(), updated_at=max(utc(job.updated_at), utc(record.updated_at)).isoformat() if record else utc(job.updated_at).isoformat())
     return data
 

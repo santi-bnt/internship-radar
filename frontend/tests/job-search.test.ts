@@ -62,6 +62,7 @@ describe("job search state", () => {
     const params = new URLSearchParams(query.split("?")[1]);
     expect(query.startsWith("/api/opportunities/page?")).toBe(true);
     expect(params.get("q")).toBe("google");
+    expect(params.get("page_size")).toBe("10");
     expect(params.get("min_score")).toBe("80");
     expect(params.get("sort")).toBe("Priority");
     expect(params.get("remote_type")).toBe("Remote");

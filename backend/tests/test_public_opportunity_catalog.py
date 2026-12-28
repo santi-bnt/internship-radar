@@ -723,6 +723,45 @@ def test_dashboard_recommendations_match_opportunities_ranking_from_persisted_ev
         assert summary["total_unique"] == page["total"] == 2
 
 
+def test_dashboard_scoring_progress_is_scoped_to_the_authenticated_owner(engine):
+    owner_a, owner_b = "progress-owner-a", "progress-owner-b"
+    profile_a = UserProfile(
+        owner_user_id=owner_a, full_name="Candidate A", degree="Engineering", university="Example",
+        graduation_year=2028, gpa=3.5, nationality="Mexico", skills=["Python"],
+    )
+    profile_b = UserProfile(
+        owner_user_id=owner_b, full_name="Candidate B", degree="Engineering", university="Example",
+        graduation_year=2028, gpa=3.5, nationality="Canada", skills=["Robotics"],
+    )
+    rows = [PublicOpportunity(
+        source_key="owner-progress", external_key=str(index), company="Example", title=f"Role {index}",
+        description="Internship", location="Remote", country="United States", category="job",
+        official_url=f"https://example.org/progress/{index}", status="unknown", evidence_source="",
+        evidence_url="", payload_hash=f"{index + 10:064x}",
+    ) for index in range(2)]
+    with Session(engine) as db:
+        db.add_all([profile_a, profile_b, *rows])
+        db.flush()
+        db.add(PublicOpportunityEvaluation(
+            owner_user_id=owner_a, public_opportunity_id=rows[0].id, profile_version=profile_version(profile_a, None),
+            opportunity_version=rows[0].payload_hash, algorithm_version=ALGORITHM_VERSION, score=88,
+            eligibility_status="ELIGIBLE", recommendation="Apply Today", result={
+                "score": 88, "eligibility_status": "ELIGIBLE", "recommendation": "Apply Today",
+                "reasons": [], "matched_skills": ["Python"], "missing_required_skills": [],
+            }, evaluated_at=datetime.now(timezone.utc), valid_until=datetime.now(timezone.utc) + timedelta(days=1),
+        ))
+        db.commit()
+        summary_a = shared_opportunities.summary_for_owner(db, owner_a)
+        summary_b = shared_opportunities.summary_for_owner(db, owner_b)
+
+    assert summary_a["evaluation_queue"]["ready"] == 1
+    assert summary_a["evaluation_queue"]["pending"] == 1
+    assert summary_b["evaluation_queue"]["ready"] == 0
+    assert summary_b["evaluation_queue"]["pending"] == 2
+    assert len(summary_b["best_matches"]) == 2
+    assert all(item["fit_score"] is None and item["eligibility_status"] == "UNKNOWN" for item in summary_b["best_matches"])
+
+
 def test_materialized_public_duplicate_uses_same_current_score_in_dashboard_and_queue(engine):
     owner = "shared-score-owner"
     profile = UserProfile(
@@ -1002,6 +1041,9 @@ def test_priority_queue_excludes_confirmed_blockers_and_gates_pending_scores(eng
             PublicOpportunity(source_key="priority-safety", external_key="pinned-pending", company="NVIDIA", title="Personally prioritized pending score",
                 description="Role", location="Mexico", country="Mexico", category="job", official_url="https://example.org/pinned-pending",
                 status="unknown", evidence_source="", evidence_url="", payload_hash="7" * 64),
+            PublicOpportunity(source_key="priority-safety", external_key="applied", company="Intel", title="Already applied high score",
+                description="Role", location="Mexico", country="Mexico", category="job", official_url="https://example.org/already-applied",
+                status="unknown", evidence_source="", evidence_url="", payload_hash="8" * 64),
         ]
         db.add_all(rows)
         db.flush()
@@ -1023,19 +1065,33 @@ def test_priority_queue_excludes_confirmed_blockers_and_gates_pending_scores(eng
         db.add(PublicOpportunityTracking(
             owner_user_id=owner, public_opportunity_id=rows[6].id, details={"priority": "High"},
         ))
+        db.add(PublicOpportunityTracking(
+            owner_user_id=owner, public_opportunity_id=rows[7].id, details={"status": "Applied"},
+        ))
+        db.add(PublicOpportunityEvaluation(
+            owner_user_id=owner, public_opportunity_id=rows[7].id, profile_version=profile_version(profile, None),
+            opportunity_version=rows[7].payload_hash, algorithm_version=ALGORITHM_VERSION, score=99,
+            eligibility_status="ELIGIBLE", recommendation="Apply Today", result={
+                "score": 99, "eligibility_status": "ELIGIBLE", "recommendation": "Apply Today",
+                "reasons": [], "matched_skills": [], "missing_required_skills": [],
+            }, evaluated_at=now, valid_until=now + timedelta(days=1),
+        ))
         db.commit()
 
         priority = shared_opportunities.page_for_owner(db, owner, sort="Priority", page_size=20)
         table = shared_opportunities.page_for_owner(db, owner, sort="Best Match", page_size=20)
 
     priority_names = [item["program"] for item in priority["items"]]
-    assert priority_names[0] == "Personally prioritized pending score"
-    assert "Marked high priority by you" in priority["items"][0]["priority_reasons"]
-    assert any("Score pending" in reason for reason in priority["items"][0]["priority_reasons"])
+    assert priority_names[0] == "Eligible scored"
     assert priority_names.index("Eligible scored") < priority_names.index("Unknown eligibility scored")
-    assert priority_names.index("Unknown eligibility scored") < priority_names.index("Pending target score")
+    assert priority_names.index("Unknown eligibility scored") < priority_names.index("Personally prioritized pending score")
+    pinned_pending = priority["items"][priority_names.index("Personally prioritized pending score")]
+    assert "Marked high priority by you" in pinned_pending["priority_reasons"]
+    assert any("Score pending" in reason for reason in pinned_pending["priority_reasons"])
     assert "Eligibility unknown; review requirements" in priority["items"][priority_names.index("Unknown eligibility scored")]["priority_reasons"]
-    assert not {"Confirmed incompatible", "Closed posting", "Expired deadline"}.intersection(priority_names)
+    assert not {"Confirmed incompatible", "Closed posting", "Expired deadline", "Already applied high score", "Pending target score"}.intersection(priority_names)
+    evaluated_scores = [item["fit_score"] for item in priority["items"] if item["fit_score"] is not None]
+    assert evaluated_scores == sorted(evaluated_scores, reverse=True)
 
     table_scores = [item["fit_score"] for item in table["items"]]
     numeric_scores = [score for score in table_scores if score is not None]
@@ -1045,6 +1101,43 @@ def test_priority_queue_excludes_confirmed_blockers_and_gates_pending_scores(eng
     by_name = {item["program"]: item for item in table["items"]}
     assert by_name["Closed posting"]["current_publication_status"] == "Closed"
     assert by_name["Unknown eligibility scored"]["profile_evaluation"]["eligibility_status"] == "UNKNOWN"
+
+
+def test_priority_pagination_ranks_all_current_scores_before_returning_a_page(engine):
+    owner = "priority-global-ranking-owner"
+    profile = UserProfile(
+        owner_user_id=owner, full_name="Synthetic", degree="Engineering", university="Example",
+        graduation_year=2028, gpa=3.5, nationality="Mexico", skills=["Python"],
+    )
+    now = datetime.now(timezone.utc)
+    with Session(engine) as db:
+        db.add(profile)
+        db.flush()
+        rows = [PublicOpportunity(
+            source_key="priority-global-ranking", external_key=str(index), company="Example",
+            title=f"Role {index:02}", description="Role", location="Mexico", country="Mexico", category="job",
+            official_url=f"https://example.org/priority-global/{index}", status="unknown", evidence_source="",
+            evidence_url="", payload_hash=f"{index + 30:064x}",
+        ) for index in range(12)]
+        db.add_all(rows)
+        db.flush()
+        for index, row in enumerate(rows):
+            score = 100 - index
+            db.add(PublicOpportunityEvaluation(
+                owner_user_id=owner, public_opportunity_id=row.id, profile_version=profile_version(profile, None),
+                opportunity_version=row.payload_hash, algorithm_version=ALGORITHM_VERSION, score=score,
+                eligibility_status="ELIGIBLE", recommendation="Apply Today", result={
+                    "score": score, "eligibility_status": "ELIGIBLE", "recommendation": "Apply Today",
+                    "reasons": [], "matched_skills": ["Python"], "missing_required_skills": [],
+                }, evaluated_at=now, valid_until=now + timedelta(days=1),
+            ))
+        db.commit()
+        first = shared_opportunities.page_for_owner(db, owner, sort="Priority", page=1, page_size=3)
+        second = shared_opportunities.page_for_owner(db, owner, sort="Priority", page=2, page_size=3)
+
+    assert [item["fit_score"] for item in first["items"]] == [100, 99, 98]
+    assert [item["fit_score"] for item in second["items"]] == [97, 96, 95]
+    assert first["total"] == second["total"] == 12
 
 
 def test_private_publication_projection_does_not_relabel_stale_or_unverified_open_as_current():
@@ -1062,6 +1155,20 @@ def test_private_publication_projection_does_not_relabel_stale_or_unverified_ope
     })
     assert status == "Unknown"
     assert shared_opportunities._private_publication_projection({"official_status": "closed"})[0] == "Closed"
+
+
+def test_priority_does_not_treat_unpersisted_private_fit_as_a_current_score():
+    item = {
+        "program": "Synthetic private posting", "fit_score": 99, "priority": "Medium",
+        "status": "Open", "current_publication_status": "Open",
+    }
+    assert shared_opportunities._private_priority_exclusion(item) == "evaluation_pending"
+    manually_pinned = {**item, "priority": "High"}
+    assert shared_opportunities._private_priority_exclusion(manually_pinned) is None
+    assert shared_opportunities._priority_order_key(item)[0] > shared_opportunities._priority_order_key({
+        "program": "Current evaluated posting", "fit_score": 80,
+        "profile_evaluation": {"score": 80, "eligibility_status": "ELIGIBLE", "calculation_status": "ready"},
+    })[0]
 
 
 def test_profile_content_changes_invalidate_durable_evaluations(engine, monkeypatch):

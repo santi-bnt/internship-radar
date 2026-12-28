@@ -15,6 +15,7 @@ from sqlalchemy import String, and_, case, func, inspect, or_, select, text
 from sqlalchemy.orm import Session
 
 from app.models import (
+    Application,
     Job,
     PublicOpportunity,
     PublicOpportunityEvaluation,
@@ -498,6 +499,10 @@ def _as_dashboard_row(
         provenance={"kind": "shared_public_catalog", "verified_on": row.evidence_checked_at.isoformat() if row.evidence_checked_at else None, "urls": [row.evidence_url] if row.evidence_url else [], "note": row.status},
         materialized_job_id=record.materialized_job_id if record else None,
     )
+    tracked_application_status = str(details.get("application_status") or details.get("status") or "")
+    value["application_status"] = tracked_application_status if tracked_application_status.casefold() in {
+        "saved", "applied", "submitted", "interview", "rejected", "accepted", "offer",
+    } else None
     value["current_publication_status"] = (
         "Open" if row.status.casefold() in {"open", "active"} and row.evidence_source and _evidence_is_current(row.evidence_checked_at)
         else "Closed" if row.status.casefold() in {"closed", "expired"}
@@ -536,47 +541,43 @@ def _priority_target_company_names() -> frozenset[str]:
     return frozenset(names)
 
 
-def _priority_order_key(item: dict) -> tuple[int, int, int, float, str]:
+def _priority_order_key(item: dict) -> tuple[int, float, int, int, int, int, int, int, str]:
+    """Rank current personalized scores first; manual priority is a tie-breaker."""
     evaluation = item.get("profile_evaluation") or {}
     eligibility = evaluation.get("eligibility_status") or (item.get("analysis") or {}).get("eligibility_status")
-    rank = {"ELIGIBLE": 5, "LIKELY_ELIGIBLE": 3, "UNKNOWN": 1, "LIKELY_INELIGIBLE": 0}.get(eligibility, 0)
-    score = evaluation.get("score") if "score" in evaluation else item.get("fit_score")
-    rank += 3 if score is not None and score >= 85 else 2 if score is not None and score >= 70 else 1 if score is not None else 0
-    company = str(item.get("organization") or item.get("company") or "")
-    rank += 2 if company in _priority_target_company_names() else 0
+    score = evaluation.get("score")
+    score_is_current = bool(evaluation) and score is not None and evaluation.get("calculation_status", "ready") == "ready"
+    eligibility_rank = {"ELIGIBLE": 4, "LIKELY_ELIGIBLE": 3, "UNKNOWN": 2, "LIKELY_INELIGIBLE": 1}.get(eligibility, 0)
+    deadline = _priority_deadline(item)
+    days = (deadline - datetime.now(timezone.utc).date()).days if deadline else None
+    urgency_rank = 3 if days is not None and 0 <= days <= 3 else 2 if days is not None and 0 <= days <= 7 else 1 if days is not None and 0 <= days <= 14 else 0
     personal_priority = str(item.get("priority") or "").casefold()
-    explicit_priority = bool(item.get("is_priority_pinned")) or personal_priority in {"very high", "high"}
-    rank += {"very high": 8, "high": 5, "medium": 2, "low": 0}.get(personal_priority, 0)
-    deadline_value = item.get("deadline") or item.get("deadline_at") or item.get("application_deadline")
-    try:
-        deadline = datetime.fromisoformat(str(deadline_value).replace("Z", "+00:00")).date()
-        days = (deadline - datetime.now(timezone.utc).date()).days
-        rank += 4 if 0 <= days <= 7 else 2 if 0 <= days <= 14 else 0
-    except (TypeError, ValueError):
-        pass
+    explicitly_prioritized = bool(item.get("is_priority_pinned")) or personal_priority in {"very high", "high"}
+    personal_rank = {"very high": 4, "high": 3, "medium": 2, "low": 1}.get(personal_priority, 0)
+    company = str(item.get("organization") or item.get("company") or "")
+    target_rank = int(company in _priority_target_company_names())
     checked = (item.get("provenance") or {}).get("verified_on") or item.get("last_verified_at")
     publication_status = item.get("current_publication_status") or item.get("official_status") or item.get("status")
     try:
         checked_at = datetime.fromisoformat(str(checked).replace("Z", "+00:00"))
         if checked_at.tzinfo is None:
             checked_at = checked_at.replace(tzinfo=timezone.utc)
-        age = datetime.now(timezone.utc) - checked_at
-        rank += 2 if age <= MAX_OPEN_EVIDENCE_AGE and str(publication_status or "").casefold() in {"open", "active"} else 0
+        freshness_rank = int(datetime.now(timezone.utc) - checked_at <= MAX_OPEN_EVIDENCE_AGE and str(publication_status or "").casefold() in {"open", "active"})
     except (TypeError, ValueError):
-        pass
+        freshness_rank = 0
     posted = item.get("posted_at") or item.get("official_posted_at") or item.get("created_at")
     try:
         posted_at = datetime.fromisoformat(str(posted).replace("Z", "+00:00"))
         if posted_at.tzinfo is None:
             posted_at = posted_at.replace(tzinfo=timezone.utc)
-        if datetime.now(timezone.utc) - posted_at <= timedelta(days=14):
-            rank += 1
+        recent_rank = int(datetime.now(timezone.utc) - posted_at <= timedelta(days=14))
     except (TypeError, ValueError):
-        pass
-    if str(item.get("application_status") or "").casefold() == "applied":
-        rank -= 5
-    score_is_current = score is not None and evaluation.get("calculation_status", "ready") == "ready"
-    return (-int(explicit_priority), -int(score_is_current), -rank, -(float(score) if score is not None else -1.0), str(item.get("program", "")).casefold())
+        recent_rank = 0
+    return (
+        -int(score_is_current), -(float(score) if score_is_current else 0.0),
+        -eligibility_rank, -urgency_rank, -int(explicitly_prioritized), -personal_rank,
+        -target_rank, -(freshness_rank + recent_rank), str(item.get("program", "")).casefold(),
+    )
 
 
 def _priority_deadline(item: dict) -> date | None:
@@ -597,6 +598,9 @@ def _private_priority_exclusion(item: dict, today: date | None = None) -> str | 
     publication_status = str(item.get("current_publication_status") or item.get("official_status") or "").casefold()
     if publication_status in {"closed", "expired"}:
         return "publication_closed"
+    application_status = str(item.get("application_status") or item.get("status") or "").casefold()
+    if application_status in {"applied", "submitted", "interview", "rejected", "accepted", "offer"}:
+        return "already_applied"
     deadline = _priority_deadline(item)
     if deadline is not None and deadline < (today or datetime.now(timezone.utc).date()):
         return "deadline_expired"
@@ -604,6 +608,11 @@ def _private_priority_exclusion(item: dict, today: date | None = None) -> str | 
     eligibility = evaluation.get("eligibility_status") or (item.get("analysis") or {}).get("eligibility_status")
     if eligibility == "NOT_ELIGIBLE":
         return "confirmed_ineligible"
+    score = evaluation.get("score")
+    score_is_current = bool(evaluation) and score is not None and evaluation.get("calculation_status", "ready") == "ready"
+    priority = str(item.get("priority") or "").casefold()
+    if not score_is_current and not item.get("is_priority_pinned") and priority not in {"high", "very high"}:
+        return "evaluation_pending"
     return None
 
 
@@ -636,7 +645,7 @@ def _priority_reasons(item: dict, *, row: PublicOpportunity | None = None) -> li
         reasons.append("Eligibility unknown; review requirements")
     elif eligibility == "LIKELY_INELIGIBLE":
         reasons.append("Eligibility may not be met; review requirements")
-    score = evaluation.get("score") if "score" in evaluation else item.get("fit_score")
+    score = evaluation.get("score")
     if score is None:
         calculation_status = evaluation.get("calculation_status")
         reasons.append(
@@ -1244,12 +1253,26 @@ def page_for_owner(
 
     if sort == "Priority":
         today = datetime.now(timezone.utc).date()
+        applied_tracking_status = func.lower(func.coalesce(PublicOpportunityTracking.details["status"].as_string(), ""))
+        applied_application = select(Application.id).where(
+            Application.owner_user_id == owner,
+            Application.job_id == PublicOpportunityTracking.materialized_job_id,
+            func.lower(Application.status).in_(("applied", "submitted", "interview", "rejected", "accepted", "offer")),
+        ).exists()
+        personal_pin = PublicOpportunityTracking.details["is_priority_pinned"].as_boolean()
+        normalized_priority = func.lower(func.coalesce(PublicOpportunityTracking.details["priority"].as_string(), "Medium"))
         statement = statement.where(
             ~func.lower(func.trim(PublicOpportunity.status)).in_(("closed", "expired")),
             or_(PublicOpportunity.deadline.is_(None), PublicOpportunity.deadline >= today),
             or_(
                 PublicOpportunityEvaluation.id.is_(None),
                 func.upper(PublicOpportunityEvaluation.eligibility_status) != "NOT_ELIGIBLE",
+            ),
+            ~applied_tracking_status.in_(("applied", "submitted", "interview", "rejected", "accepted", "offer")),
+            or_(PublicOpportunityTracking.materialized_job_id.is_(None), ~applied_application),
+            or_(
+                PublicOpportunityEvaluation.score.is_not(None),
+                personal_pin.is_(True), normalized_priority.in_(("high", "very high")),
             ),
         )
 
@@ -1260,14 +1283,15 @@ def page_for_owner(
         statement = statement.order_by(PublicOpportunity.deadline.is_(None), PublicOpportunity.deadline.asc(), PublicOpportunity.title.asc())
     elif sort == "Priority":
         eligibility_rank = case(
-            (PublicOpportunityEvaluation.eligibility_status == "ELIGIBLE", 5),
+            (PublicOpportunityEvaluation.eligibility_status == "ELIGIBLE", 4),
             (PublicOpportunityEvaluation.eligibility_status == "LIKELY_ELIGIBLE", 3),
-            (PublicOpportunityEvaluation.eligibility_status == "UNKNOWN", 1), else_=0,
+            (PublicOpportunityEvaluation.eligibility_status == "UNKNOWN", 2),
+            (PublicOpportunityEvaluation.eligibility_status == "LIKELY_INELIGIBLE", 1), else_=0,
         )
-        score_rank = case((PublicOpportunityEvaluation.score >= 85, 3), (PublicOpportunityEvaluation.score >= 70, 2), (PublicOpportunityEvaluation.score.is_not(None), 1), else_=0)
         deadline_rank = case(
-            (and_(PublicOpportunity.deadline.is_not(None), PublicOpportunity.deadline >= datetime.now(timezone.utc).date(), PublicOpportunity.deadline <= (datetime.now(timezone.utc) + timedelta(days=7)).date()), 4),
-            (and_(PublicOpportunity.deadline.is_not(None), PublicOpportunity.deadline >= datetime.now(timezone.utc).date(), PublicOpportunity.deadline <= (datetime.now(timezone.utc) + timedelta(days=14)).date()), 2), else_=0,
+            (and_(PublicOpportunity.deadline.is_not(None), PublicOpportunity.deadline >= today, PublicOpportunity.deadline <= today + timedelta(days=3)), 3),
+            (and_(PublicOpportunity.deadline.is_not(None), PublicOpportunity.deadline > today + timedelta(days=3), PublicOpportunity.deadline <= today + timedelta(days=7)), 2),
+            (and_(PublicOpportunity.deadline.is_not(None), PublicOpportunity.deadline > today + timedelta(days=7), PublicOpportunity.deadline <= today + timedelta(days=14)), 1), else_=0,
         )
         target_rank = case((PublicOpportunity.company.in_(_priority_target_company_names()), 2), else_=0)
         freshness_rank = case(
@@ -1276,20 +1300,20 @@ def page_for_owner(
         )
         normalized_priority = func.lower(priority_value)
         personal_priority_rank = case(
-            (normalized_priority == "very high", 8), (normalized_priority == "high", 5),
-            (normalized_priority == "medium", 2), (normalized_priority == "low", 0), else_=0,
+            (normalized_priority == "very high", 4), (normalized_priority == "high", 3),
+            (normalized_priority == "medium", 2), (normalized_priority == "low", 1), else_=0,
         )
-        applied_rank = case((func.lower(func.coalesce(PublicOpportunityTracking.details["status"].as_string(), "")) == "applied", -5), else_=0)
         personal_pin = PublicOpportunityTracking.details["is_priority_pinned"].as_boolean()
         explicitly_prioritized = case(
             (or_(personal_pin.is_(True), normalized_priority.in_(("very high", "high"))), 1), else_=0,
         )
         has_current_score = case((PublicOpportunityEvaluation.score.is_not(None), 1), else_=0)
+        posted_recently = case((func.coalesce(PublicOpportunity.posted_date, func.date(PublicOpportunity.imported_at)) >= (today - timedelta(days=14)), 1), else_=0)
         statement = statement.order_by(
-            explicitly_prioritized.desc(),
             has_current_score.desc(),
-            (eligibility_rank + score_rank + deadline_rank + target_rank + freshness_rank + personal_priority_rank + applied_rank).desc(),
-            PublicOpportunityEvaluation.score.desc().nulls_last(), PublicOpportunity.title.asc(),
+            PublicOpportunityEvaluation.score.desc().nulls_last(),
+            eligibility_rank.desc(), deadline_rank.desc(), explicitly_prioritized.desc(), personal_priority_rank.desc(),
+            target_rank.desc(), (freshness_rank + posted_recently).desc(), PublicOpportunity.title.asc(),
         )
     elif sort == "Recently Added":
         statement = statement.order_by(PublicOpportunity.imported_at.desc(), PublicOpportunity.title.asc())

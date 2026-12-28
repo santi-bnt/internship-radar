@@ -190,7 +190,7 @@ def test_authenticated_dashboard_and_opportunities_share_geography_scoring_and_p
         zapopan = next(item for item in priority.json()["items"] if item["program"] == "Zapopan industry")
         assert zapopan["profile_evaluation"]["eligibility_status"] == "UNKNOWN"
         assert "Eligibility unknown; review requirements" in zapopan["priority_reasons"]
-        assert priority.json()["items"][-1]["program"] == "Monterrey pending"
+        assert "Monterrey pending" not in {item["program"] for item in priority.json()["items"]}
 
         assert [item["program"] for item in favorites.json()["items"]] == ["Guadalajara research"]
         assert [item["program"] for item in second_favorites.json()["items"]] == ["Austin industry"]
