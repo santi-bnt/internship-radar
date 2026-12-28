@@ -309,6 +309,28 @@ def test_evaluation_processor_module_imports_without_local_pythonpath():
     assert "--max-batches" in completed.stdout
 
 
+def test_scoring_queue_audit_is_manual_read_only_and_uses_only_database_url_secret():
+    workflow_path = ROOT / ".github/workflows/read-only-scoring-queue-audit.yml"
+    workflow = workflow_path.read_text(encoding="utf-8-sig")
+    script = (ROOT / "backend/scripts/audit_public_evaluation_queue_readonly.py").read_text(
+        encoding="utf-8-sig"
+    )
+    assert "workflow_dispatch:" in workflow
+    assert "schedule:" not in workflow and "push:" not in workflow and "pull_request:" not in workflow
+    assert "permissions:\n  contents: read" in workflow
+    assert "DATABASE_URL: ${{ secrets.DATABASE_URL }}" in workflow
+    assert "secrets." not in workflow.replace("secrets.DATABASE_URL", "")
+    assert "python -m scripts.audit_public_evaluation_queue_readonly" in workflow
+    assert "SET TRANSACTION READ ONLY" in script
+    assert "SET LOCAL statement_timeout" in script
+    assert 'EXPECTED_REVISION = "20261227_44"' in script
+    assert "process_evaluation_batch" not in script
+    assert "enqueue_owner_evaluations" not in script
+    assert "enqueue_all_owners" not in script
+    assert "init_db" not in script
+    assert "from alembic" not in script and "command.upgrade" not in script
+
+
 def test_persistent_evaluation_migration_is_additive_after_tracking():
     migration = (ROOT / "backend/alembic/versions/20261226_43_persistent_public_evaluations.py").read_text(encoding="utf-8-sig")
     assert 'down_revision = "20261223_42"' in migration
