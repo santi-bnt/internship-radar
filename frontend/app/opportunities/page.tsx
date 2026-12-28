@@ -48,6 +48,19 @@ export default function OpportunitiesPage() {
   const [discovery, setDiscovery] = useState<Discovery | null>(null);
   const [busy, setBusy] = useState<number | string | null>(null);
   useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const requestedSort = params.get("sort");
+    if (requestedSort && sorts.includes(requestedSort)) setSort(requestedSort);
+    if (params.has("q")) setQuery(params.get("q") || "");
+    const routeFilters = ["country", "metro_area", "program_type", "target_group", "min_score", "remote_type", "profile_eligibility", "recommendation", "date"];
+    const incoming: Filters = {};
+    for (const key of routeFilters) {
+      const value = params.get(key);
+      if (value) incoming[key] = value;
+    }
+    if (Object.keys(incoming).length) setFilters(incoming);
+  }, []);
+  useEffect(() => {
     const version = ++pageRequestVersion.current;
     const controller = new AbortController();
     setLoading(true); setLoadingMore(false); setItems([]); setTotal(0); setPage(1); setError("");

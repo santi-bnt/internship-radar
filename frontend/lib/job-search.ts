@@ -301,7 +301,7 @@ export function buildResultsQuery(
 export function buildPriorityResultsQuery(filters: CurrentResultFilters): string {
   const params = new URLSearchParams({
     page: "1",
-    page_size: "5",
+    page_size: "10",
     sort: "Priority",
   });
   if (filters.q.trim()) params.set("q", filters.q.trim());

@@ -7,11 +7,17 @@ import {
   CheckCircle2,
   CircleSlash2,
   Clock3,
+  Compass,
+  Factory,
+  Globe2,
   LoaderCircle,
+  MapPin,
+  Microscope,
   Radar,
   Search,
   Send,
   Siren,
+  Star,
 } from "lucide-react";
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -319,7 +325,17 @@ export default function DashboardPage() {
   ];
   const catalog = hasValidDashboardData ? stats.opportunity_catalog : null;
   const catalogNumber = (value: number | undefined) => loading || !hasValidDashboardData ? "—" : (value ?? 0).toLocaleString();
-  const summaryLink = (item: { id: number }) => `/opportunities/${item.id}`;
+  const priorityParams = new URLSearchParams({ sort: "Priority" });
+  if (resultFilters.q.trim()) priorityParams.set("q", resultFilters.q.trim());
+  if (resultFilters.minScore) priorityParams.set("min_score", resultFilters.minScore);
+  if (resultFilters.recommendation) priorityParams.set("recommendation", resultFilters.recommendation);
+  if (resultFilters.remoteType) priorityParams.set("remote_type", resultFilters.remoteType);
+  if (resultFilters.eligibility) priorityParams.set("profile_eligibility", resultFilters.eligibility);
+  if (resultFilters.date !== "Any date") priorityParams.set("date", resultFilters.date);
+  if (resultFilters.targetGroup) priorityParams.set("target_group", resultFilters.targetGroup);
+  if (resultFilters.country) priorityParams.set("country", resultFilters.country);
+  if (resultFilters.metroArea) priorityParams.set("metro_area", resultFilters.metroArea);
+  if (resultFilters.category) priorityParams.set("program_type", resultFilters.category);
 
   return (
     <>
@@ -369,48 +385,68 @@ export default function DashboardPage() {
         ))}
       </section>
 
-      <section className="catalog-dashboard content-section" aria-labelledby="catalog-dashboard-title">
-        <div className="section-heading">
-          <div><p className="eyebrow">Unified opportunity source</p><h2 id="catalog-dashboard-title">Opportunity landscape</h2><p>Shared public postings and your own tracked opportunities, deduplicated for this view.</p></div>
-          <Link className="button secondary" href="/opportunities">Browse all opportunities</Link>
+      <section className="dashboard-opportunity-overview" aria-label="Opportunity overview">
+        <div className="dashboard-overview-heading">
+          <span className="eyebrow">Opportunity overview</span>
+          <Link className="text-link" href="/opportunities">Browse all opportunities <Compass size={15} /></Link>
         </div>
-        <div className="catalog-metrics">
-          <div><strong>{catalogNumber(catalog?.total_unique)}</strong><span>Unique opportunities</span></div>
-          <div><strong>{catalogNumber(catalog?.by_country.Mexico)}</strong><span>Mexico</span></div>
-          <div><strong>{catalogNumber(catalog?.guadalajara_zmg)}</strong><span>Guadalajara ZMG</span></div>
-          <div><strong>{catalogNumber(catalog?.by_country["United States"])}</strong><span>United States</span></div>
-          <div><strong>{catalogNumber(catalog?.by_country.Canada)}</strong><span>Canada</span></div>
-          <div><strong>{catalogNumber(catalog?.by_category.Industry)}</strong><span>Industry</span></div>
-          <div><strong>{catalogNumber(catalog?.by_category.Research)}</strong><span>Research</span></div>
-          <div><strong>{catalogNumber(catalog?.public_verified_open)}</strong><span>Verified open</span></div>
-          <div><strong>{catalogNumber(catalog?.public_unknown_status_or_evidence)}</strong><span>Pending verification</span></div>
-          <div><strong>{catalogNumber(catalog?.favorites)}</strong><span>Your favorites</span></div>
-          <div><strong>{catalogNumber(stats.applications)}</strong><span>Your applications</span></div>
+        <div className="catalog-metrics" aria-label="Opportunity statistics">
+          {[
+            ["Total opportunities", catalogNumber(catalog?.total_unique), Globe2],
+            ["Mexico", catalogNumber(catalog?.by_country.Mexico), MapPin],
+            ["Guadalajara ZMG", catalogNumber(catalog?.guadalajara_zmg), MapPin],
+            ["United States", catalogNumber(catalog?.by_country["United States"]), MapPin],
+            ["Canada", catalogNumber(catalog?.by_country.Canada), MapPin],
+            ["Industry", catalogNumber(catalog?.by_category.Industry), Factory],
+            ["Research", catalogNumber(catalog?.by_category.Research), Microscope],
+            ["Verified open", catalogNumber(catalog?.public_verified_open), CheckCircle2],
+            ["Pending verification", catalogNumber(catalog?.public_unknown_status_or_evidence), Clock3],
+            ["Favorites", catalogNumber(catalog?.favorites), Star],
+            ["Applications", catalogNumber(stats.applications), Send],
+          ].map(([label, value, Icon]) => {
+            const MetricIcon = Icon as typeof Globe2;
+            return <div className="stat-card catalog-stat" key={label as string}>
+              <span className="stat-icon blue"><MetricIcon size={16} /></span>
+              <div><strong>{loading || !hasValidDashboardData ? "—" : value as string}</strong><span>{label as string}</span></div>
+            </div>;
+          })}
         </div>
-        <div className="catalog-highlights">
-          <div><h3>Recently added</h3>{catalog?.recent.length ? catalog.recent.map((item) => <Link key={`${item.id}:${item.official_url}`} href={summaryLink(item)}><strong>{item.program}</strong><span>{item.organization} · {item.country} · {item.status}</span></Link>) : <p className="muted">{hasValidDashboardData ? "No recent opportunities." : "Waiting for a valid dashboard response."}</p>}</div>
-        </div>
-        <p className="muted">Unknown or older than 30 days evidence is shown as pending and excluded from verified open counts. Evaluations: {catalog?.evaluation_queue.ready ?? 0} ready, {catalog?.evaluation_queue.queued ?? 0} queued, {catalog?.evaluation_queue.processing ?? 0} processing, {catalog?.evaluation_queue.failed ?? 0} failed.</p>
+        {(() => {
+          const ready = catalog?.evaluation_queue.ready ?? 0;
+          const total = ready + (catalog?.evaluation_queue.pending ?? 0);
+          const percent = total ? Math.round((ready / total) * 100) : 0;
+          return <div className="scoring-progress" aria-label={`Personal scoring ${ready} of ${total} evaluations ready`}>
+            <span>Personal scoring</span><div className="scoring-progress-track" role="progressbar" aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100}><i style={{ width: `${percent}%` }} /></div>
+            <small>{ready.toLocaleString()} of {total.toLocaleString()} ready</small>
+          </div>;
+        })()}
       </section>
 
       <CurrentResultsFilters value={resultFilters} onChange={(next) => { setTablePage(1); setResultFilters(next); }} />
 
       <section className="content-section priority-section" aria-labelledby="priority-queue-title">
         <div className="section-heading">
-          <div><h2 id="priority-queue-title"><Siren size={17} /> Priority queue</h2><p>Shortlist ranked by current fit, eligibility, deadlines, target-company relevance, freshness and your application state.</p></div>
-          <span className="priority-summary">{priorityJobs.total.toLocaleString()} matching</span>
+          <div><h2 id="priority-queue-title"><Siren size={17} /> Priority queue</h2><p>Your strongest actionable matches, ranked by current score and eligibility.</p></div>
+          <Link className="text-link" href={`/opportunities?${priorityParams.toString()}`}>See all {priorityJobs.total.toLocaleString()} results</Link>
         </div>
-        {priorityJobs.items.length ? <div className="opportunity-grid">
-          {priorityJobs.items.map((item) => <article className="card opportunity-card" key={item.id}>
-            <div className="opportunity-card-top"><span className="opportunity-badge">{item.country || "Unknown"}</span><strong className="opportunity-score">{item.fit_score === null ? "Evaluation pending" : <>{item.fit_score}<small>/100 fit</small></>}</strong></div>
-            <h3><Link href={`/opportunities/${item.id}`}>{item.program}</Link></h3>
-            <p className="opportunity-org">{item.organization}{item.location ? ` · ${item.location}` : ""}</p>
-            <p className="opportunity-caption">{item.program_type} · {item.status}</p>
-            <p className="opportunity-caption">Eligibility: {item.profile_evaluation?.eligibility_status || "UNKNOWN"} · {item.profile_evaluation?.recommendation || "Review profile"}</p>
-            {item.priority_reasons?.length ? <p className="opportunity-caption">Why highlighted: {item.priority_reasons.join(" · ")}</p> : null}
-            <Link className="button secondary" href={`/opportunities/${item.id}`}>View opportunity</Link>
-          </article>)}
-        </div> : <p className="muted">{loading ? "Loading ranked opportunities…" : "No opportunities match the current filters."}</p>}
+        {priorityJobs.items.length ? <div className="priority-list" role="list" aria-label="Top actionable opportunities">
+          {priorityJobs.items.map((item, index) => {
+            const manual = item.priority_reasons?.some((reason) => reason === "Pinned by you" || reason.startsWith("Marked "));
+            const deadline = item.deadline_at || item.deadline;
+            return <article className="priority-row" role="listitem" key={item.id}>
+              <span className="priority-position">{index + 1}</span>
+              <div className="priority-role"><div className="priority-company-line"><strong>{item.organization}</strong>{manual && <span className="manual-priority-badge">Your priority</span>}</div><Link href={`/opportunities/${item.id}`}>{item.program}</Link></div>
+              <span className="priority-location">{item.location || [item.city, item.country].filter(Boolean).join(", ") || "Location unknown"}</span>
+              <span className="priority-kind">{item.program_type}</span>
+              <strong className="priority-fit">{item.fit_score === null ? "Pending" : `${item.fit_score} fit`}</strong>
+              <span className={`priority-eligibility ${item.profile_evaluation?.eligibility_status === "ELIGIBLE" ? "is-eligible" : ""}`}>{item.profile_evaluation?.eligibility_status === "ELIGIBLE" ? "Eligible" : item.profile_evaluation?.eligibility_status === "LIKELY_ELIGIBLE" ? "Likely eligible" : item.profile_evaluation?.eligibility_status === "LIKELY_INELIGIBLE" ? "Possible mismatch" : "Eligibility unknown"}</span>
+              <span className="priority-app-state"><span>{item.application_status || "Not applied"}</span><small>{item.current_publication_status || "Unknown"} posting</small></span>
+              {deadline && <span className="priority-deadline">Due {formatDate(deadline)}</span>}
+              <Link className="priority-detail-link" href={`/opportunities/${item.id}`} aria-label={`View ${item.program}`}>Details</Link>
+              {item.priority_reasons?.length ? <small className="priority-reasons">{item.priority_reasons.join(" · ")}</small> : null}
+            </article>;
+          })}
+        </div> : <p className="muted">{loading ? "Loading ranked opportunities…" : (catalog?.evaluation_queue.pending ?? 0) > 0 ? "Your personalized evaluations are pending. Recommendations will appear when current scores are ready." : "No actionable opportunities match the current filters."}</p>}
       </section>
 
       <section className="content-section">
