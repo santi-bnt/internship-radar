@@ -72,4 +72,4 @@ jobs:
           PY
       - name: Enqueue and process bounded evaluation batches
         working-directory: backend
-        run: python scripts/process_public_opportunity_evaluations.py --batch-size "${{ inputs.batch_size }}" --max-batches "${{ inputs.max_batches }}"
+        run: python -m scripts.process_public_opportunity_evaluations --batch-size "${{ inputs.batch_size }}" --max-batches "${{ inputs.max_batches }}"

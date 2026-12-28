@@ -1,5 +1,8 @@
 import json
+import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -151,7 +154,7 @@ def test_catalog_sync_manual_dispatch_does_not_enable_scheduled_or_legacy_jobs()
     assert "steps.selected.outputs.task == 'verification'" in automate.group("body")
     assert "if: steps.selected.outputs.task != 'catalog_sync'" in automate.group("body")
     assert "if: inputs.task == 'catalog_sync'" not in legacy.group("body")
-    assert "process_public_opportunity_evaluations.py --batch-size 100 --max-batches 5" in automate.group("body")
+    assert "python -m scripts.process_public_opportunity_evaluations --batch-size 100 --max-batches 5" in automate.group("body")
     assert "cancel-in-progress: false" in workflow
 
 
@@ -277,7 +280,33 @@ def test_evaluation_batch_workflow_is_manual_confirmed_serialized_and_not_schedu
     assert "secrets.DATABASE_URL" in workflow
     assert "public_opportunity_evaluation_jobs" in workflow
     assert "20261227_44" in workflow
-    assert "scripts/process_public_opportunity_evaluations.py" in workflow
+    assert "python -m scripts.process_public_opportunity_evaluations" in workflow
+    assert "scripts/process_public_opportunity_evaluations.py" not in workflow
+
+
+def test_evaluation_processor_workflows_use_module_entrypoint_from_backend():
+    for filename in ("scheduled-searches.yml", "public-opportunity-evaluations.yml"):
+        workflow = (ROOT / ".github/workflows" / filename).read_text(encoding="utf-8-sig")
+        assert "working-directory: backend" in workflow
+        assert "python -m scripts.process_public_opportunity_evaluations" in workflow
+        assert "python scripts/process_public_opportunity_evaluations.py" not in workflow
+
+
+def test_evaluation_processor_module_imports_without_local_pythonpath():
+    clean_env = os.environ.copy()
+    clean_env.pop("PYTHONPATH", None)
+    completed = subprocess.run(
+        [sys.executable, "-m", "scripts.process_public_opportunity_evaluations", "--help"],
+        cwd=ROOT / "backend",
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert completed.returncode == 0, "module help invocation failed without PYTHONPATH"
+    assert "--batch-size" in completed.stdout
+    assert "--max-batches" in completed.stdout
 
 
 def test_persistent_evaluation_migration_is_additive_after_tracking():

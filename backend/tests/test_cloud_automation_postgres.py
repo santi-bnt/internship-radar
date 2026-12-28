@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 from uuid import uuid4
 from datetime import datetime, timedelta, timezone
@@ -37,12 +40,13 @@ from app.security.identity import JOSHUA_EMAIL, JOSHUA_USER_ID
 from app.services.public_opportunity_catalog import export_public_opportunities, import_public_opportunities
 from app.services.shared_opportunities import page_for_owner
 from app.services.automation_identity import ensure_automation_identity
-from app.services.public_opportunity_evaluations import enqueue_all_owners, enqueue_owner_evaluations, process_evaluation_batch
+from app.services.public_opportunity_evaluations import enqueue_all_owners, process_evaluation_batch
 from app.sources.base import NormalizedJob
 from conftest import security_headers
 
 
 DATABASE_URL = os.getenv("TEST_DATABASE_URL", "")
+BACKEND_DIR = Path(__file__).resolve().parents[1]
 pytestmark = pytest.mark.skipif(
     not DATABASE_URL,
     reason="requires isolated PostgreSQL; GitHub Actions supplies TEST_DATABASE_URL",
@@ -173,18 +177,45 @@ def test_discovery_catalog_import_durable_personal_scoring_and_opportunity_surfa
             # can process each owner's isolated queue; discovery stays
             # scoped to its automation owner above.
             db.info.pop("owner_user_id", None)
-            all_queue = enqueue_all_owners(db, max_jobs=500)
-            assert all_queue["owners"] == 3 and all_queue["queued"] == 3
-            assert enqueue_owner_evaluations(db, incomplete)["queued"] == 0
+            db.commit()
+            clean_env = os.environ.copy()
+            clean_env["DATABASE_URL"] = engine.url.render_as_string(hide_password=False)
+            clean_env.pop("PYTHONPATH", None)
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "scripts.process_public_opportunity_evaluations",
+                    "--batch-size",
+                    "3",
+                    "--max-batches",
+                    "1",
+                    "--enqueue-max-jobs",
+                    "500",
+                ],
+                cwd=BACKEND_DIR,
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            assert completed.returncode == 0, (
+                f"module entrypoint failed ({completed.returncode}); "
+                "stderr omitted to keep database connection details out of test logs"
+            )
+            totals = json.loads(completed.stdout.strip().splitlines()[-1])
+            assert totals["owners"] == 3 and totals["queued"] == 3, totals
+            assert totals["claimed"] == 3 and totals["completed"] == 3, totals
+            assert totals["failed"] == 0, totals
+            db.expire_all()
             queued_jobs = list(db.scalars(select(PublicOpportunityEvaluationJob).where(
                 PublicOpportunityEvaluationJob.owner_user_id.in_([owner, other, third, incomplete, automation_owner]),
                 PublicOpportunityEvaluationJob.public_opportunity_id == row_id,
             )))
-            assert len(queued_jobs) == 3 and all(job.status == "queued" for job in queued_jobs), [
+            assert len(queued_jobs) == 3 and all(job.status == "completed" for job in queued_jobs), [
                 (job.owner_user_id, job.status, job.available_at.isoformat()) for job in queued_jobs
             ]
-            processed = process_evaluation_batch(db, batch_size=3)
-            assert processed["completed"] == 3, processed
             evaluations = list(db.scalars(select(PublicOpportunityEvaluation).where(
                 PublicOpportunityEvaluation.public_opportunity_id == row_id,
                 PublicOpportunityEvaluation.owner_user_id.in_([owner, other, third, incomplete, automation_owner]),

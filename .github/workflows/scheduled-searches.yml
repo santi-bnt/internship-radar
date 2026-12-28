@@ -100,7 +100,7 @@ jobs:
         if: steps.selected.outputs.task != 'catalog_sync'
         run: python -m scripts.sync_automation_jobs_to_public_catalog
       - name: Process a bounded batch of durable personalized evaluations
-        run: python scripts/process_public_opportunity_evaluations.py --batch-size 100 --max-batches 5
+        run: python -m scripts.process_public_opportunity_evaluations --batch-size 100 --max-batches 5
 
   legacy_manual:
     if: inputs.confirm_write == 'yes' && contains(fromJSON('["expire_deadlines","gdl_remote","google_import","priority_import","force_apply_import","restore_five_rings"]'), inputs.task)
