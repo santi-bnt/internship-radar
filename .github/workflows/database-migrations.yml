@@ -15,13 +15,14 @@ on:
       target_revision:
         description: Select only the reviewed additive revision
         required: true
-        default: "20261222_41"
+        default: "20261227_44"
         type: choice
         options:
           - "20261104_33"
           - "20261222_41"
           - "20261223_42"
           - "20261226_43"
+          - "20261227_44"
       confirm_apply:
         description: Required confirmation for migration mode
         required: true
@@ -101,7 +102,7 @@ jobs:
         run: psql "$TEST_PSQL_URL" --set ON_ERROR_STOP=1 --file "$RUNNER_TEMP/neon-public-schema.sql"
       - name: Set the observed revision on the schema-only test copy
         run: psql "$TEST_PSQL_URL" --set ON_ERROR_STOP=1 --command "INSERT INTO public.alembic_version (version_num) VALUES ('20261112_40')"
-      - name: Verify 40 to 42 migration against the isolated Neon schema copy
+      - name: Verify the revision 40 path through revision 44 against isolated PostgreSQL
         env:
           DATABASE_URL: ${{ env.TEST_DATABASE_URL }}
         run: python -m scripts.verify_public_catalog_migration_clone
@@ -154,8 +155,11 @@ jobs:
         if: inputs.target_revision != '20261104_33'
         run: python -c "from app.db.session import engine; from app.services.public_opportunity_catalog import validate_public_catalog_schema; print(validate_public_catalog_schema(engine))"
       - name: Verify per-user tracking schema and isolation
-        if: inputs.target_revision == '20261223_42' || inputs.target_revision == '20261226_43'
+        if: inputs.target_revision == '20261223_42' || inputs.target_revision == '20261226_43' || inputs.target_revision == '20261227_44'
         run: python -c "from app.db.session import engine; from app.services.shared_opportunities import validate_tracking_schema; print(validate_tracking_schema(engine))"
       - name: Verify persistent evaluation schema and isolation
-        if: inputs.target_revision == '20261226_43'
+        if: inputs.target_revision == '20261226_43' || inputs.target_revision == '20261227_44'
         run: python -c "from app.db.session import engine; from app.services.shared_opportunities import validate_evaluation_schema; print(validate_evaluation_schema(engine))"
+      - name: Verify durable public revalidation queue schema
+        if: inputs.target_revision == '20261227_44'
+        run: python -c "from app.db.session import engine; from app.services.public_opportunity_revalidation import revalidation_schema_problems; problems = revalidation_schema_problems(engine); print(problems); raise SystemExit(bool(problems))"

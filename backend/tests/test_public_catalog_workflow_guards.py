@@ -40,12 +40,13 @@ def test_migration_workflow_quotes_revision_and_confirmation_yaml_scalars():
     )
     assert target_input is not None
     target_values = target_input.group("body")
-    assert re.search(r'^        default: "20261222_41"$', target_values, re.MULTILINE)
+    assert re.search(r'^        default: "20261227_44"$', target_values, re.MULTILINE)
     assert re.findall(r'^          - "(202[0-9_]+)"$', target_values, re.MULTILINE) == [
         "20261104_33",
         "20261222_41",
         "20261223_42",
         "20261226_43",
+        "20261227_44",
     ]
 
     confirmation_inputs = re.search(
@@ -73,11 +74,17 @@ def test_public_catalog_automation_schedule_is_gated_and_migration_is_manual():
     assert 'cron: "17 */6 * * *"' in workflow
     assert 'cron: "31 3 * * *"' in workflow
     assert 'cron: "47 9 * * *"' in workflow
-    assert "vars.PUBLIC_AUTOMATION_VALIDATED == 'catalog-43-scoring-live-verified'" in workflow
+    assert "vars.PUBLIC_AUTOMATION_VALIDATED == 'catalog-44-multiuser-automation-ready'" in workflow
     assert "vars.ENABLE_PUBLIC_AUTOMATION == 'true'" in workflow
     assert 'default: "no"' in workflow
     assert "inputs.confirm_write == 'yes'" in workflow
     assert "catalog_sync" in workflow
+    assert "revalidate_public" in workflow
+    automate = re.search(r"(?ms)^  automate:\n(?P<body>.*?)(?=^  legacy_manual:)", workflow)
+    assert automate is not None
+    assert "secrets.PRIMARY_USER_ID" not in automate.group("body")
+    assert "secrets.AUTOMATION_USER_ID" not in automate.group("body")
+    assert "scripts.revalidate_public_opportunities" in automate.group("body")
     migration = (ROOT / ".github/workflows/database-migrations.yml").read_text(encoding="utf-8-sig")
     assert "  schedule:" not in migration
 
@@ -127,7 +134,7 @@ def test_catalog_sync_manual_dispatch_does_not_enable_scheduled_or_legacy_jobs()
     assert "catalog_sync" in json.loads(automate_allowlist.group(1))
     assert "catalog_sync" not in json.loads(legacy_allowlist.group(1))
     assert "github.event_name == 'schedule'" in automate.group("body")
-    assert "vars.PUBLIC_AUTOMATION_VALIDATED == 'catalog-43-scoring-live-verified'" in automate.group("body")
+    assert "vars.PUBLIC_AUTOMATION_VALIDATED == 'catalog-44-multiuser-automation-ready'" in automate.group("body")
     assert "vars.ENABLE_PUBLIC_AUTOMATION == 'true'" in automate.group("body")
     schedule_mapping = automate.group("body").split(
         'case "${{ github.event.schedule }}"', maxsplit=1
@@ -174,7 +181,7 @@ def test_memory_soak_workflow_runs_pr_smoke_and_keeps_manual_full_mode_isolated(
     assert "github.event_name == 'pull_request' && 'smoke' || inputs.test_mode" in workflow
     assert "image: postgres:16" in workflow
     assert "--memory=512m" in (ROOT / "backend/scripts/render_memory_soak.py").read_text(encoding="utf-8")
-    assert "host.docker.internal:5432/postgres" in (ROOT / "backend/scripts/render_memory_soak.py").read_text(encoding="utf-8")
+    assert "container_database_url()" in (ROOT / "backend/scripts/render_memory_soak.py").read_text(encoding="utf-8")
     assert "neon.tech" not in workflow
     assert "secrets." not in workflow
 
@@ -203,12 +210,12 @@ def test_public_catalog_migration_keeps_the_neon_40_lineage():
     assert '"20261222_41": {"20261104_33", "20261112_40"}' in preflight
 
 
-def test_alembic_has_one_linear_head_through_revision_43():
+def test_alembic_has_one_linear_head_through_revision_44():
     config = Config(str(ROOT / "backend/alembic.ini"))
     config.set_main_option("script_location", str(ROOT / "backend/alembic"))
     scripts = ScriptDirectory.from_config(config)
 
-    assert scripts.get_heads() == ["20261226_43"]
+    assert scripts.get_heads() == ["20261227_44"]
     expected_chain = {
         "20261109_34": "20261104_33",
         "20261110_35": "20261109_34",
@@ -220,6 +227,7 @@ def test_alembic_has_one_linear_head_through_revision_43():
         "20261222_41": "20261112_40",
         "20261223_42": "20261222_41",
         "20261226_43": "20261223_42",
+        "20261227_44": "20261226_43",
     }
     for revision, parent in expected_chain.items():
         assert scripts.get_revision(revision).down_revision == parent
@@ -240,6 +248,7 @@ def test_preflight_accepts_schema_equivalent_revision_33_or_40_for_catalog():
     check_public_catalog_migration.require_expected_revision(["20261112_40"], "20261222_41")
     check_public_catalog_migration.require_expected_revision(["20261222_41"], "20261223_42")
     check_public_catalog_migration.require_expected_revision(["20261223_42"], "20261226_43")
+    check_public_catalog_migration.require_expected_revision(["20261226_43"], "20261227_44")
     check_public_catalog_migration.require_expected_revision(["20261101_32"], "20261104_33")
     with pytest.raises(SystemExit, match="Revision 20261104_33 must run first.*backfills discovery evidence"):
         check_public_catalog_migration.require_expected_revision(["20261101_32"], "20261222_41")
@@ -267,7 +276,7 @@ def test_evaluation_batch_workflow_is_manual_confirmed_serialized_and_not_schedu
     assert "cancel-in-progress: false" in workflow
     assert "secrets.DATABASE_URL" in workflow
     assert "public_opportunity_evaluation_jobs" in workflow
-    assert "20261226_43" in workflow
+    assert "20261227_44" in workflow
     assert "scripts/process_public_opportunity_evaluations.py" in workflow
 
 

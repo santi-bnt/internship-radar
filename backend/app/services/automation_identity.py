@@ -3,7 +3,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.models import CompanySource, TargetCompany, UserProfile
+from app.models import ApplicationProfile, AuthorizedAccount, CompanySource, ResumeProfile, TargetCompany, UserProfile
+from app.core.service_identity import AUTOMATION_SERVICE_USER_ID
 from app.services.discovery_orchestration import source_domain, source_group
 from app.sources.company_sources import OFFICIAL_COMPANY_SOURCES
 from app.sources.community_sources import COMMUNITY_SOURCES
@@ -11,16 +12,30 @@ from app.sources.community_sources import COMMUNITY_SOURCES
 
 def ensure_automation_identity(db: Session) -> dict[str, int]:
     owner_id = settings.effective_automation_user_id
-    personal_id = settings.primary_user_id.strip()
-    if not owner_id or not personal_id:
-        raise RuntimeError("AUTOMATION_USER_ID and PRIMARY_USER_ID deny-list are required")
-    if owner_id == personal_id:
-        raise RuntimeError("Automation identity must differ from the personal owner")
+    if owner_id != AUTOMATION_SERVICE_USER_ID:
+        raise RuntimeError("Unexpected automation identity")
+
+    if db.scalar(select(AuthorizedAccount.id).where(AuthorizedAccount.user_id == owner_id).limit(1)):
+        raise RuntimeError("Reserved automation identity collides with a human account; refusing to continue")
 
     db.info["owner_user_id"] = owner_id
     profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == owner_id).limit(1))
     profile_created = 0
     if profile is None:
+        # The reserved ID cannot be selected by human authentication. Check
+        # existing owner columns once before first provisioning as well, so an
+        # orphaned private record is never silently adopted as service data.
+        from app.db.session import Base
+
+        for mapper in Base.registry.mappers:
+            model = mapper.class_
+            if model is UserProfile:
+                continue
+            for attribute in ("owner_user_id", "user_id"):
+                if hasattr(model, attribute) and db.scalar(
+                    select(mapper.primary_key[0]).where(getattr(model, attribute) == owner_id).limit(1)
+                ) is not None:
+                    raise RuntimeError("Reserved automation identity collides with existing owner data; refusing to continue")
         profile = UserProfile(
             owner_user_id=owner_id,
             full_name="Internship Radar Automation",
@@ -37,6 +52,7 @@ def ensure_automation_identity(db: Session) -> dict[str, int]:
             notification_email="",
             email_notifications=False,
             priority_alerts=False,
+            onboarding_status="SERVICE_ACCOUNT",
             include_remote=True,
             include_hybrid=True,
             include_onsite=True,
@@ -45,6 +61,12 @@ def ensure_automation_identity(db: Session) -> dict[str, int]:
         db.add(profile)
         profile_created = 1
         db.flush()
+    elif profile.onboarding_status != "SERVICE_ACCOUNT":
+        raise RuntimeError("Reserved automation identity is occupied by a non-service profile")
+    if db.scalar(select(ResumeProfile.id).where(ResumeProfile.user_id == owner_id).limit(1)) or db.scalar(
+        select(ApplicationProfile.id).where(ApplicationProfile.owner_user_id == owner_id).limit(1)
+    ):
+        raise RuntimeError("Automation identity must not own a human resume or application profile")
 
     definitions: list[dict] = []
     for item in OFFICIAL_COMPANY_SOURCES:

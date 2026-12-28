@@ -16,6 +16,7 @@ from app.core.config import settings
 from app.db.init_db import init_db
 from app.db.session import SessionLocal
 from app.models import CompanySource, Job, JobAnalysis, TargetCompany, UserProfile, ResumeProfile
+from app.core.service_identity import is_automation_service_user
 from app.services.classification import (
     detect_recycled_posting,
     location_allowed,
@@ -180,6 +181,13 @@ def persist_analysis(db: Session, job: Job, profile: UserProfile) -> JobAnalysis
     return analysis
 
 
+def _persist_refresh_analysis(db: Session, job: Job, profile: UserProfile) -> JobAnalysis | None:
+    """Service-owned discovery records are not personal scoring subjects."""
+    if is_automation_service_user(profile.owner_user_id):
+        return None
+    return persist_analysis(db, job, profile)
+
+
 async def _revalidate_jobs(
     db: Session,
     *,
@@ -251,7 +259,7 @@ async def _revalidate_jobs(
                 profiles[job.owner_user_id] = profile
         if profile is None:
             continue
-        persist_analysis(db, job, profile)
+        _persist_refresh_analysis(db, job, profile)
 
     db.commit()
     return summary
@@ -731,7 +739,7 @@ async def refresh_all_sources(
                     is_new = True
                     summary["jobs_created"] += 1
                 seen_job_ids.add(job.id)
-                persist_analysis(db, job, profile)
+                _persist_refresh_analysis(db, job, profile)
                 discovery_state = record_discovery(db, job, data)
                 if is_new and duplicate_candidate is not None:
                     discovery_state.duplicate_confidence = duplicate_confidence
@@ -796,11 +804,11 @@ async def refresh_all_sources(
                         job.official_status = "unavailable"
                         job.verification_status = "verification_failed"
                         job.status_reason = "Closed after disappearing from the official board three times."
-                        persist_analysis(db, job, profile)
+                        _persist_refresh_analysis(db, job, profile)
                         notification_events.append((job.id, False, previous_state))
                         summary["jobs_closed"] += 1
                     else:
-                        persist_analysis(db, job, profile)
+                        _persist_refresh_analysis(db, job, profile)
                         notification_events.append((job.id, False, previous_state))
                     record_absence(db, job, complete_snapshot=True)
 

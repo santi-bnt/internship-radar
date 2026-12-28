@@ -6,11 +6,12 @@ import hashlib
 import json
 import logging
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
+from app.core.service_identity import AUTOMATION_SERVICE_USER_ID, is_automation_service_user
 from app.models import (
     AuthorizedAccount,
     PublicOpportunity,
@@ -32,7 +33,7 @@ _PROFILE_FIELDS = (
     "expected_graduation_date", "degree_field", "veteran_status", "military_status",
     "military_spouse", "disability_status", "current_service_member", "work_authorizations",
     "work_authorized_countries", "us_work_authorized", "requires_us_employment_sponsorship",
-    "skills",
+    "skills", "projects",
 )
 _RESUME_FIELDS = (
     "skills_json", "projects_json", "coursework_json", "certifications_json",
@@ -58,6 +59,50 @@ def profile_version(profile: UserProfile | None, resume: ResumeProfile | None) -
         "resume": {name: getattr(resume, name, None) for name in _RESUME_FIELDS} if resume else None,
     }
     return _stable_hash(values)
+
+
+def profile_ready_for_evaluation(profile: UserProfile | None, resume: ResumeProfile | None) -> bool:
+    """Require substantive profile and capability evidence; never invent a score."""
+    if profile is None or is_automation_service_user(profile.owner_user_id):
+        return False
+    if str(profile.onboarding_status or "").strip().upper() in {
+        "INCOMPLETE", "PENDING", "NEEDS_INPUT", "NEEDS_COMPLETION", "DRAFT", "SERVICE_ACCOUNT",
+    }:
+        return False
+    education_ready = _has_profile_evidence(profile.degree) and _has_profile_evidence(profile.university)
+    capability_evidence = any(_has_profile_evidence(value) for value in (
+        profile.skills,
+        profile.projects,
+        getattr(resume, "skills_json", None),
+        getattr(resume, "projects_json", None),
+        getattr(resume, "experience_json", None),
+        getattr(resume, "coursework_json", None),
+        getattr(resume, "certifications_json", None),
+    ))
+    return education_ready and capability_evidence
+
+
+def _has_profile_evidence(value: object) -> bool:
+    """Treat empty JSON and placeholder strings as missing profile evidence."""
+    placeholders = {"", "unknown", "unspecified", "not applicable", "n/a", "none", "prefer not to say"}
+    if value is None:
+        return False
+    if isinstance(value, str):
+        normalized = value.strip().casefold()
+        if normalized in placeholders:
+            return False
+        try:
+            decoded = json.loads(normalized)
+        except (TypeError, ValueError):
+            return True
+        if decoded is value or isinstance(decoded, str) and decoded == value:
+            return True
+        return _has_profile_evidence(decoded)
+    if isinstance(value, dict):
+        return any(_has_profile_evidence(item) for item in value.values())
+    if isinstance(value, (list, tuple, set)):
+        return any(_has_profile_evidence(item) for item in value)
+    return bool(value)
 
 
 def opportunity_version(row: PublicOpportunity) -> str:
@@ -89,11 +134,21 @@ def _aware(value: datetime) -> datetime:
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
 
-def enqueue_owner_evaluations(db: Session, owner: str, *, now: datetime | None = None) -> dict[str, int]:
+def enqueue_owner_evaluations(
+    db: Session,
+    owner: str,
+    *,
+    now: datetime | None = None,
+    limit: int | None = None,
+) -> dict[str, int]:
     """Coalesce stale evaluations into durable work, safe under concurrent requests."""
+    if is_automation_service_user(owner):
+        return {"stale": 0, "queued": 0}
     now = now or datetime.now(timezone.utc)
     profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == owner))
     resume = db.scalar(select(ResumeProfile).where(ResumeProfile.user_id == owner))
+    if not profile_ready_for_evaluation(profile, resume):
+        return {"stale": 0, "queued": 0}
     current_profile_version = profile_version(profile, resume)
     current_evaluation = and_(
         PublicOpportunityEvaluation.public_opportunity_id == PublicOpportunity.id,
@@ -103,12 +158,17 @@ def enqueue_owner_evaluations(db: Session, owner: str, *, now: datetime | None =
         PublicOpportunityEvaluation.algorithm_version == ALGORITHM_VERSION,
         or_(PublicOpportunityEvaluation.valid_until.is_(None), PublicOpportunityEvaluation.valid_until > now),
     )
-    rows = db.scalars(
+    statement = (
         select(PublicOpportunity)
         .outerjoin(PublicOpportunityEvaluation, current_evaluation)
         .where(PublicOpportunityEvaluation.id.is_(None))
         .order_by(PublicOpportunity.id)
-    ).all()
+    )
+    if limit is not None:
+        if limit < 1:
+            raise ValueError("limit must be positive")
+        statement = statement.limit(limit)
+    rows = db.scalars(statement).all()
     if not rows:
         return {"stale": 0, "queued": 0}
     stale = [(row, opportunity_version(row)) for row in rows]
@@ -177,17 +237,46 @@ def enqueue_owner_evaluations(db: Session, owner: str, *, now: datetime | None =
     return {"stale": len(stale), "queued": queued}
 
 
-def enqueue_all_owners(db: Session) -> dict[str, int]:
+def enqueue_all_owners(
+    db: Session,
+    *,
+    max_jobs: int = 500,
+    now: datetime | None = None,
+) -> dict[str, int]:
+    """Queue an evenly budgeted, resumable slice for each ready human owner."""
+    if max_jobs < 1:
+        raise ValueError("max_jobs must be positive")
+    now = now or datetime.now(timezone.utc)
     owners = set(db.scalars(select(UserProfile.owner_user_id).where(UserProfile.owner_user_id.is_not(None))))
     owners.update(db.scalars(select(ResumeProfile.user_id)))
     owners.update(db.scalars(select(AuthorizedAccount.user_id).where(AuthorizedAccount.is_active.is_(True))))
-    owners.discard("")
-    queued = stale = 0
+    owners = {owner for owner in owners if owner and not is_automation_service_user(owner)}
+    ready_owners = []
     for owner in sorted(owners):
-        result = enqueue_owner_evaluations(db, owner)
+        profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == owner))
+        resume = db.scalar(select(ResumeProfile).where(ResumeProfile.user_id == owner))
+        if profile_ready_for_evaluation(profile, resume):
+            ready_owners.append(owner)
+    if not ready_owners:
+        return {"owners": 0, "stale": 0, "queued": 0}
+    if len(ready_owners) > max_jobs:
+        # Rotate the bounded owner window by six-hour automation slot. Stable
+        # ordering makes the cursor reproducible across runner restarts.
+        slot = int(_aware(now).timestamp() // (6 * 60 * 60))
+        start = (slot * max_jobs) % len(ready_owners)
+        ready_owners = (ready_owners[start:] + ready_owners[:start])[:max_jobs]
+    per_owner, remainder = divmod(max_jobs, len(ready_owners))
+    if per_owner == 0:
+        ready_owners = ready_owners[:max_jobs]
+        per_owner = 1
+        remainder = 0
+    queued = stale = 0
+    for index, owner in enumerate(ready_owners):
+        owner_limit = per_owner + (1 if index < remainder else 0)
+        result = enqueue_owner_evaluations(db, owner, limit=owner_limit)
         queued += result["queued"]
         stale += result["stale"]
-    return {"owners": len(owners), "stale": stale, "queued": queued}
+    return {"owners": len(ready_owners), "stale": stale, "queued": queued}
 
 
 def _claim_jobs(db: Session, *, batch_size: int, now: datetime) -> list[int]:
@@ -197,9 +286,23 @@ def _claim_jobs(db: Session, *, batch_size: int, now: datetime) -> list[int]:
         (PublicOpportunityEvaluationJob.attempts < MAX_ATTEMPTS) & (PublicOpportunityEvaluationJob.available_at <= now),
         (PublicOpportunityEvaluationJob.status == "processing") & (PublicOpportunityEvaluationJob.lease_until <= now),
     )
-    jobs = db.scalars(select(PublicOpportunityEvaluationJob).where(ready)
-        .order_by(PublicOpportunityEvaluationJob.available_at, PublicOpportunityEvaluationJob.id)
-        .limit(batch_size).with_for_update(skip_locked=True)).all()
+    ranked_ready = select(
+        PublicOpportunityEvaluationJob.id.label("job_id"),
+        func.row_number().over(
+            partition_by=PublicOpportunityEvaluationJob.owner_user_id,
+            order_by=(PublicOpportunityEvaluationJob.available_at, PublicOpportunityEvaluationJob.id),
+        ).label("owner_turn"),
+    ).where(
+        ready,
+        PublicOpportunityEvaluationJob.owner_user_id != AUTOMATION_SERVICE_USER_ID,
+    ).subquery()
+    jobs = db.scalars(
+        select(PublicOpportunityEvaluationJob)
+        .join(ranked_ready, ranked_ready.c.job_id == PublicOpportunityEvaluationJob.id)
+        .order_by(ranked_ready.c.owner_turn, PublicOpportunityEvaluationJob.available_at, PublicOpportunityEvaluationJob.id)
+        .limit(batch_size)
+        .with_for_update(of=PublicOpportunityEvaluationJob, skip_locked=True)
+    ).all()
     ids = []
     for job in jobs:
         job.status = "processing"
@@ -254,6 +357,18 @@ def process_evaluation_batch(db: Session, *, batch_size: int = 100, now: datetim
                 job.updated_at = now
                 db.commit()
                 retried += 1
+                continue
+
+            if not profile_ready_for_evaluation(profile, resume):
+                # The owner may have removed or not yet completed profile
+                # evidence since enqueue. A completed marker prevents retry
+                # churn; a later profile version change reopens the job.
+                job.status = "completed"
+                job.lease_until = None
+                job.last_error_code = None
+                job.updated_at = now
+                db.commit()
+                completed += 1
                 continue
 
             result = _profile_evaluation(row, profile, resume)

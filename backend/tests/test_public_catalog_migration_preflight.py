@@ -23,15 +23,17 @@ def test_production_automation_guard_refuses_sqlite_even_if_present(monkeypatch)
     local_engine.dispose()
 
 
-def test_production_automation_guard_requires_revision_43_and_persistent_scoring_schema(monkeypatch):
+def test_production_automation_guard_requires_revision_44_and_public_revalidation_schema(monkeypatch):
     import app.services.public_opportunity_catalog as catalog
+    import app.services.public_opportunity_revalidation as revalidation
     import app.services.shared_opportunities as shared
 
     required_tables = {
         "alembic_version", "public_opportunities", "public_opportunity_tracking",
         "public_opportunity_evaluations", "public_opportunity_evaluation_jobs",
+        "public_opportunity_revalidation_jobs",
     }
-    revision = "20261226_43"
+    revision = "20261227_44"
 
     class Result:
         def scalars(self):
@@ -64,13 +66,14 @@ def test_production_automation_guard_requires_revision_43_and_persistent_scoring
     monkeypatch.setattr(catalog, "validate_public_catalog_schema", lambda _engine: None)
     monkeypatch.setattr(shared, "validate_tracking_schema", lambda _engine: None)
     monkeypatch.setattr(shared, "validate_evaluation_schema", lambda _engine: None)
+    monkeypatch.setattr(revalidation, "revalidation_schema_problems", lambda _engine: [])
 
     require_production_catalog_database(Engine())
-    revision = "20261223_42"
-    with pytest.raises(RuntimeError, match="requires Alembic revision 20261226_43"):
+    revision = "20261226_43"
+    with pytest.raises(RuntimeError, match="requires Alembic revision 20261227_44"):
         require_production_catalog_database(Engine())
 
-    revision = "20261226_43"
-    required_tables.remove("public_opportunity_evaluation_jobs")
+    revision = "20261227_44"
+    required_tables.remove("public_opportunity_revalidation_jobs")
     with pytest.raises(RuntimeError, match="persistent evaluation schema are incomplete"):
         require_production_catalog_database(Engine())

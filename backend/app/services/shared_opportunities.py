@@ -30,9 +30,9 @@ from app.services.normalization import scoped_clean_text_cache
 from app.services.scoring import analyze_job
 from app.services.public_opportunity_evaluations import (
     ALGORITHM_VERSION,
-    enqueue_owner_evaluations,
     opportunity_version,
     profile_version,
+    profile_ready_for_evaluation,
 )
 
 OVERLAY_FIELDS = frozenset({
@@ -467,11 +467,17 @@ def _as_dashboard_row(
     materialize_started = time.perf_counter()
     value = _public_input(row, details).model_dump(mode="json")
     record_scoring_stage("response_materialization", (time.perf_counter() - materialize_started) * 1000)
+    status_text = {
+        "failed": ("Evaluation failed", "The personalized evaluation exhausted its controlled retries."),
+        "profile_incomplete": ("Complete your profile to calculate a match", "No score is shown until your profile has enough education and capability evidence."),
+        "pending": ("Evaluation pending", "The durable scoring workflow will pick up this opportunity."),
+        "processing": ("Evaluation in progress", "The durable scoring workflow is evaluating this opportunity."),
+    }.get(calculation_status, ("Evaluation queued", "A personalized evaluation is queued for background processing."))
     evaluation = evaluation or {
         "score": None,
         "eligibility_status": "UNKNOWN",
-        "recommendation": "Evaluation failed" if calculation_status == "failed" else "Evaluation queued",
-        "reasons": ["The personalized evaluation exhausted its controlled retries." if calculation_status == "failed" else "A personalized evaluation is queued for background processing."],
+        "recommendation": status_text[0],
+        "reasons": [status_text[1]],
         "matched_skills": [],
         "missing_required_skills": [],
         "calculation_status": calculation_status,
@@ -500,6 +506,23 @@ def _as_dashboard_row(
     value["current_publication_checked_at"] = row.evidence_checked_at
     value["priority_reasons"] = _priority_reasons(value, row=row)
     return value
+
+
+def _evaluation_status(
+    profile: UserProfile | None,
+    resume: ResumeProfile | None,
+    job: PublicOpportunityEvaluationJob | None,
+    evaluation: dict | None,
+) -> str:
+    if evaluation is not None:
+        return "ready"
+    if not profile_ready_for_evaluation(profile, resume):
+        return "profile_incomplete"
+    if job is None:
+        return "pending"
+    if job.status == "failed" and job.attempts >= 5:
+        return "failed"
+    return "processing" if job.status == "processing" else "queued"
 
 
 @lru_cache(maxsize=1)
@@ -620,7 +643,9 @@ def _priority_reasons(item: dict, *, row: PublicOpportunity | None = None) -> li
             "Score pending; evaluation failed"
             if calculation_status == "failed"
             else "Score pending; evaluation queued"
-            if calculation_status in {"queued", "processing"}
+            if calculation_status in {"queued", "processing", "pending"}
+            else "Profile incomplete; evaluation is intentionally not queued"
+            if calculation_status == "profile_incomplete"
             else "Score unavailable; review before prioritizing"
         )
     if score is not None and score >= 85:
@@ -853,7 +878,7 @@ def _project_for_owner(
             persisted = evaluations.get(row.id)
             evaluation = persisted.result if persisted is not None and persisted.opportunity_version == row.payload_hash else None
             job = jobs_by_public_id.get(row.id)
-            calculation_status = "failed" if job is not None and job.status == "failed" and job.attempts >= 5 else "queued"
+            calculation_status = _evaluation_status(profile, resume, job, evaluation)
             shared.append(_as_dashboard_row(row, record, evaluation, calculation_status))
             scoring_count += persisted is not None
     logger.info(
@@ -866,7 +891,6 @@ def _project_for_owner(
 
 
 def list_for_owner(db: Session, owner: str, existing_jobs: list[dict]) -> list[dict]:
-    enqueue_owner_evaluations(db, owner)
     return _project_for_owner(db, owner, existing_jobs)[0]
 
 
@@ -906,7 +930,6 @@ def summary_for_owner(db: Session, owner: str, existing_jobs: list[dict] | None 
     resume = db.scalar(select(ResumeProfile).where(ResumeProfile.user_id == owner))
     expected_profile = profile_version(profile, resume)
     private = _align_private_scores_with_catalog(db, owner, private, expected_profile)
-    queued = enqueue_owner_evaluations(db, owner)
     private_urls = {
         dashboard.canonical_url(str(item.get("official_url") or ""))
         for item in private if item.get("official_url")
@@ -1029,7 +1052,7 @@ def summary_for_owner(db: Session, owner: str, existing_jobs: list[dict] | None 
             "official_url": item.get("official_url", ""),
         }
 
-    ranked = page_for_owner(db, owner, existing_jobs=private, page=1, page_size=6, enqueue=False, align_private=False)["items"]
+    ranked = page_for_owner(db, owner, existing_jobs=private, page=1, page_size=6, align_private=False)["items"]
     best = [summary_item_from_projection(item) for item in ranked]
     recent = sorted([*private, *(summary_item(row) for row in public_recent_rows)], key=lambda item: str(item.get("created_at") or ""), reverse=True)[:6]
     for item in private:
@@ -1038,7 +1061,7 @@ def summary_for_owner(db: Session, owner: str, existing_jobs: list[dict] | None 
         category_totals["Research" if "research" in kind else "Industry" if kind else "Other"] += 1
     logger.info(
         "scoring_stages operation=dashboard_catalog_summary public=%s current_evaluations=%s queued=%s duration_ms=%.1f",
-        shared_count, current_scores, queued["queued"], (time.perf_counter() - started) * 1000,
+        shared_count, current_scores, queue_counts.get("queued", 0), (time.perf_counter() - started) * 1000,
     )
     return {
         "total_unique": len(private) + shared_count,
@@ -1068,10 +1091,9 @@ def page_for_owner(
     sort: str = "Best Match",
     page: int = 1,
     page_size: int = 24,
-    enqueue: bool = True,
     align_private: bool = True,
 ) -> dict:
-    """Queue stale scoring durably, then filter/rank/page shared rows in SQL."""
+    """Filter and page persisted scores; HTTP requests never enqueue catalog work."""
     selected = filters or {}
     private = existing_jobs if existing_jobs is not None else dashboard.list_opportunities(db, owner)
     profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == owner))
@@ -1079,9 +1101,6 @@ def page_for_owner(
     expected_profile = profile_version(profile, resume)
     if align_private:
         private = _align_private_scores_with_catalog(db, owner, private, expected_profile)
-    if enqueue:
-        enqueue_owner_evaluations(db, owner)
-
     normalize = _normalize_search
     terms = [term for term in normalize(query).strip().split() if term]
     private_filtered: list[dict] = []
@@ -1291,7 +1310,7 @@ def page_for_owner(
     public_items = []
     for row, tracking, evaluation_row, job_row in rows:
         evaluation = evaluation_row.result if evaluation_row is not None else None
-        calculation_status = "failed" if evaluation is None and job_row is not None and job_row.status == "failed" and job_row.attempts >= 5 else "queued"
+        calculation_status = _evaluation_status(profile, resume, job_row, evaluation)
         public_items.append(_as_dashboard_row(row, tracking, evaluation, calculation_status))
     combined = [*private_filtered, *public_items]
 
@@ -1363,7 +1382,6 @@ def find_public_duplicate(db: Session, value: OpportunityInput) -> PublicOpportu
 
 
 def project_for_owner(db: Session, owner: str, row: PublicOpportunity, record: PublicOpportunityTracking | None) -> dict:
-    enqueue_owner_evaluations(db, owner)
     profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == owner))
     resume = db.scalar(select(ResumeProfile).where(ResumeProfile.user_id == owner))
     expected_profile = profile_version(profile, resume)
@@ -1379,8 +1397,8 @@ def project_for_owner(db: Session, owner: str, row: PublicOpportunity, record: P
         PublicOpportunityEvaluationJob.owner_user_id == owner,
         PublicOpportunityEvaluationJob.public_opportunity_id == row.id,
     ))
-    failed = evaluation is None and job is not None and job.status == "failed" and job.attempts >= 5
-    return _as_dashboard_row(row, record, evaluation.result if evaluation is not None else None, "failed" if failed else "queued")
+    status = _evaluation_status(profile, resume, job, evaluation.result if evaluation is not None else None)
+    return _as_dashboard_row(row, record, evaluation.result if evaluation is not None else None, status)
 
 
 def update_assessment(db: Session, owner: str, row: PublicOpportunity, value: OpportunityInput) -> dict:

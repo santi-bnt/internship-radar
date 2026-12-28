@@ -19,6 +19,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
+from sqlalchemy.engine import make_url
 from app.core.config import settings
 from app.db.session import Base, engine
 from app.models import AuthorizedAccount, PublicOpportunity, PublicOpportunityTracking, ResumeProfile, UserProfile
@@ -51,6 +52,14 @@ def safe_database_guard() -> None:
     host = urlsplit(settings.database_url.replace("postgresql+psycopg://", "postgresql://", 1)).hostname
     if host not in {"localhost", "127.0.0.1"}:
         raise RuntimeError("Refusing destructive fixture setup: DATABASE_URL must point to local disposable PostgreSQL.")
+
+
+def container_database_url() -> str:
+    """Connect the isolated container to the same explicitly local test database."""
+    url = make_url(settings.database_url)
+    if url.host not in {"localhost", "127.0.0.1"}:
+        raise RuntimeError("Refusing container setup: DATABASE_URL must point to local disposable PostgreSQL.")
+    return url.set(host="host.docker.internal").render_as_string(hide_password=False)
 
 
 def reset_database_schema() -> None:
@@ -211,7 +220,7 @@ def start_backend(image: str, report: dict | None = None) -> None:
         "--memory=512m", "--memory-swap=512m",
         "--add-host=host.docker.internal:host-gateway",
         "-p", "127.0.0.1:18080:8000",
-        "-e", "DATABASE_URL=postgresql+psycopg://postgres:postgres@host.docker.internal:5432/postgres",
+        "-e", f"DATABASE_URL={container_database_url()}",
         "-e", "ENVIRONMENT=production", "-e", "APP_ACCESS_ENABLED=true",
         "-e", f"INTERNAL_API_SECRET={TEST_INTERNAL_SECRET}",
         "-e", f"USER_IDENTITY_SIGNING_SECRET={TEST_SECRET}",
@@ -597,7 +606,8 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
         worker_output = run([
             "docker", "exec", "--workdir", "/app", BACKEND_NAME,
             "python", "-m", "scripts.process_public_opportunity_evaluations",
-            "--batch-size", "100", "--max-batches", str(batch_limit), "--no-enqueue",
+            "--batch-size", "100", "--max-batches", str(batch_limit),
+            "--enqueue-max-jobs", str(min(20000, size * 2)),
         ])
         worker_result = json.loads(worker_output)
         if worker_result.get("completed") != size * 2 or worker_result.get("failed"):
@@ -684,7 +694,7 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
             incremental_output = run([
                 "docker", "exec", "--workdir", "/app", BACKEND_NAME,
                 "python", "-m", "scripts.process_public_opportunity_evaluations",
-                "--batch-size", "10", "--max-batches", "1", "--no-enqueue",
+            "--batch-size", "10", "--max-batches", "1", "--enqueue-max-jobs", "2",
             ])
             incremental_result = json.loads(incremental_output)
             if incremental_result.get("completed") != 2 or incremental_result.get("failed"):

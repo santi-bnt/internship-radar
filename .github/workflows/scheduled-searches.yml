@@ -16,6 +16,7 @@ on:
           - high_priority
           - general
           - verification
+          - revalidate_public
           - catalog_sync
           - expire_deadlines
           - gdl_remote
@@ -41,7 +42,7 @@ concurrency:
 
 jobs:
   automate:
-    if: (github.event_name == 'schedule' && vars.PUBLIC_AUTOMATION_VALIDATED == 'catalog-43-scoring-live-verified' && vars.ENABLE_PUBLIC_AUTOMATION == 'true') || (github.event_name == 'workflow_dispatch' && inputs.confirm_write == 'yes' && contains(fromJSON('["high_priority","general","verification","catalog_sync"]'), inputs.task))
+    if: (github.event_name == 'schedule' && vars.PUBLIC_AUTOMATION_VALIDATED == 'catalog-44-multiuser-automation-ready' && vars.ENABLE_PUBLIC_AUTOMATION == 'true') || (github.event_name == 'workflow_dispatch' && inputs.confirm_write == 'yes' && contains(fromJSON('["high_priority","general","verification","revalidate_public","catalog_sync"]'), inputs.task))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -49,8 +50,6 @@ jobs:
         working-directory: backend
     env:
       DATABASE_URL: ${{ secrets.DATABASE_URL }}
-      AUTOMATION_USER_ID: ${{ secrets.AUTOMATION_USER_ID }}
-      PRIMARY_USER_ID: ${{ secrets.PRIMARY_USER_ID }}
       SCHEDULER_ENABLED: "false"
       SEARCH_SCHEDULER_ENABLED: "false"
       EMAIL_ENABLED: "false"
@@ -79,7 +78,7 @@ jobs:
             esac
           fi
           echo "task=$task" >> "$GITHUB_OUTPUT"
-      - name: Validate schema and idempotently provision neutral automation identity
+      - name: Validate schema and idempotently provision reserved discovery identity
         if: steps.selected.outputs.task != 'catalog_sync'
         run: python -m scripts.ensure_automation_identity
       - name: Import allowlisted public catalog
@@ -91,9 +90,12 @@ jobs:
       - name: Run general discovery
         if: steps.selected.outputs.task == 'general'
         run: python -m app.jobs.search_general
-      - name: Revalidate service-owned opportunities
+      - name: Revalidate legacy private opportunities
         if: steps.selected.outputs.task == 'verification'
         run: python -m app.jobs.verify_active_jobs
+      - name: Revalidate shared public catalog with durable checkpoints
+        if: steps.selected.outputs.task == 'revalidate_public' || steps.selected.outputs.task == 'verification'
+        run: python -m scripts.revalidate_public_opportunities --enqueue-limit 500 --batch-size 20 --max-batches 3
       - name: Sync only service-owned allowlisted fields to the shared catalog
         if: steps.selected.outputs.task != 'catalog_sync'
         run: python -m scripts.sync_automation_jobs_to_public_catalog

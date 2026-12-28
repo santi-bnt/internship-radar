@@ -11,8 +11,8 @@ def main() -> int:
     from app.db.session import engine
     require_production_catalog_database(engine)
     owner_id = settings.effective_automation_user_id
-    if not owner_id or not settings.primary_user_id.strip() or owner_id == settings.primary_user_id.strip():
-        raise SystemExit("A distinct AUTOMATION_USER_ID and PRIMARY_USER_ID deny-list are required")
+    if not owner_id:
+        raise SystemExit("The reserved public discovery service identity is unavailable")
     with SessionLocal() as db:
         db.info["owner_user_id"] = owner_id
         payload = export_public_opportunities(

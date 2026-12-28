@@ -294,6 +294,25 @@ def test_soak_timeout_budgets_distinguish_normal_scoring_and_document_requests()
     assert soak.selected_sizes("full", "1412,5000,10000") == [1412, 5000, 10000]
 
 
+def test_container_database_url_uses_only_the_local_disposable_database(monkeypatch):
+    monkeypatch.setattr(
+        soak,
+        "settings",
+        type("Settings", (), {"database_url": "postgresql+psycopg://postgres:postgres@127.0.0.1:55439/internship_test"})(),
+    )
+    assert soak.container_database_url() == (
+        "postgresql+psycopg://postgres:postgres@host.docker.internal:55439/internship_test"
+    )
+
+    monkeypatch.setattr(
+        soak,
+        "settings",
+        type("Settings", (), {"database_url": "postgresql+psycopg://user:password@db.example.test/app"})(),
+    )
+    with pytest.raises(RuntimeError, match="local disposable PostgreSQL"):
+        soak.container_database_url()
+
+
 def test_tracked_request_records_method_route_timeout_and_completion():
     class Response:
         status_code = 200
@@ -675,6 +694,11 @@ def test_scoring_stage_metrics_aggregate_counts_and_duration_without_content(cap
 
 def test_backend_startup_enables_application_telemetry_on_stdout(monkeypatch):
     commands = []
+    monkeypatch.setattr(
+        soak,
+        "settings",
+        type("Settings", (), {"database_url": "postgresql+psycopg://postgres:postgres@127.0.0.1:5432/postgres"})(),
+    )
     monkeypatch.setattr(soak, "run", lambda command, **_kwargs: commands.append(command) or "")
     monkeypatch.setattr(soak, "time", soak.time)
     # The fake Docker command also needs health to return immediately.
