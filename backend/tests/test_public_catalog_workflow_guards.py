@@ -1,5 +1,8 @@
 import json
+import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -287,6 +290,23 @@ def test_evaluation_processor_workflows_use_module_entrypoint_from_backend():
         assert "working-directory: backend" in workflow
         assert "python -m scripts.process_public_opportunity_evaluations" in workflow
         assert "python scripts/process_public_opportunity_evaluations.py" not in workflow
+
+
+def test_evaluation_processor_module_imports_without_local_pythonpath():
+    clean_env = os.environ.copy()
+    clean_env.pop("PYTHONPATH", None)
+    completed = subprocess.run(
+        [sys.executable, "-m", "scripts.process_public_opportunity_evaluations", "--help"],
+        cwd=ROOT / "backend",
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert completed.returncode == 0, "module help invocation failed without PYTHONPATH"
+    assert "--batch-size" in completed.stdout
+    assert "--max-batches" in completed.stdout
 
 
 def test_persistent_evaluation_migration_is_additive_after_tracking():
