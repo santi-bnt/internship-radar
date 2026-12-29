@@ -233,8 +233,9 @@ def seed_database(size: int) -> dict[str, int]:
                         status="Applied", notes="synthetic applied private opportunity"),
         ])
         db.commit()
-    return {**expected, "Guadalajara ZMG": zmg, "total": size, "verified_open": 10,
-            "research": len(range(0, size, 9)),
+    return {**expected, "Mexico": max(0, mexico - 1), "Guadalajara ZMG": max(0, zmg - 1),
+            "total": size, "verified_open": 9,
+            "research": max(0, len(range(0, size, 9)) - 1),
             "private_job_ids": private_job_ids}
 
 
@@ -647,11 +648,16 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
             record_last_measurement(report)
             if key == "stats":
                 summary = data["opportunity_catalog"]
-                private_count = len(BENCHMARK_USERS)
-                expected_unique = size + private_count
+                private_count = 2  # Owner A has one unique private job plus one public duplicate.
+                shared_count = size - 1  # The matching public posting is removed from this owner's shared set.
+                expected_unique = private_count + shared_count
                 if summary["total_unique"] != expected_unique or summary["by_country"].get("Mexico") != expected["Mexico"]:
-                    raise RuntimeError(f"Summary mismatch at size {size}.")
-                if summary["private_unique"] != private_count or summary["shared_unique"] != size:
+                    raise RuntimeError(
+                        f"Summary mismatch at size {size}: unique={summary['total_unique']} "
+                        f"(expected {expected_unique}), Mexico={summary['by_country'].get('Mexico')} "
+                        f"(expected {expected['Mexico']})."
+                    )
+                if summary["private_unique"] != private_count or summary["shared_unique"] != shared_count:
                     raise RuntimeError(f"Public/private opportunity identity counts mismatch at size {size}.")
                 if summary["guadalajara_zmg"] != expected["Guadalajara ZMG"]:
                     raise RuntimeError(f"Guadalajara ZMG mismatch at size {size}.")
@@ -663,8 +669,9 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
                     raise RuntimeError(f"{key} total {data['total']} != expected {expected_count} at size {size}.")
             elif key == "research" and data["total"] != expected["research"]:
                 raise RuntimeError(f"Research total {data['total']} != expected {expected['research']} at size {size}.")
-        first, first_elapsed = request(client, "/api/opportunities/page?q=Robotics%20Embedded%20Internship&page_size=1", identity_headers(EMAIL_A, OWNER_A), report=report)
-        second, second_elapsed = request(client, "/api/opportunities/page?q=Robotics%20Embedded%20Internship&page_size=1", identity_headers(EMAIL_B, OWNER_B), report=report)
+        shared_scoring_query = f"/api/opportunities/page?q=Synthetic%20Opportunity%201&country=Mexico&page_size=1"
+        first, first_elapsed = request(client, shared_scoring_query, identity_headers(EMAIL_A, OWNER_A), report=report)
+        second, second_elapsed = request(client, shared_scoring_query, identity_headers(EMAIL_B, OWNER_B), report=report)
         if first.status_code != 200 or second.status_code != 200:
             raise RuntimeError("Profile-specific scoring request failed.")
         expected_evaluations = size * len(BENCHMARK_USERS) + len(BENCHMARK_USERS)
@@ -701,8 +708,8 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
         if noop_result.get("claimed") != 0 or noop_result.get("completed") != 0 or noop_result.get("failed"):
             raise RuntimeError(f"Unchanged evaluations were recalculated by an idempotent batch: {noop_result}")
         results["unchanged_evaluation_batch"] = noop_result
-        first, first_elapsed = request(client, "/api/opportunities/page?q=Robotics%20Embedded%20Internship&page_size=1", identity_headers(EMAIL_A, OWNER_A), report=report)
-        second, second_elapsed = request(client, "/api/opportunities/page?q=Robotics%20Embedded%20Internship&page_size=1", identity_headers(EMAIL_B, OWNER_B), report=report)
+        first, first_elapsed = request(client, shared_scoring_query, identity_headers(EMAIL_A, OWNER_A), report=report)
+        second, second_elapsed = request(client, shared_scoring_query, identity_headers(EMAIL_B, OWNER_B), report=report)
         if first.status_code != 200 or second.status_code != 200:
             raise RuntimeError("Persisted profile-specific scoring request failed.")
         first_items = {item["id"]: item for item in first.json().get("items", [])}
@@ -726,7 +733,7 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
             f"/api/opportunities/page?q=Synthetic%20Opportunity%20{size - 1}&country=Europe&page_size=1"
         )
         score_snapshots = []
-        for email, owner in BENCHMARK_USERS:
+        for owner, email in BENCHMARK_USERS:
             response, _ = request(client, persistence_query, identity_headers(email, owner), report=report)
             items = response.json().get("items", []) if response.status_code == 200 else []
             if len(items) != 1 or items[0].get("fit_score") is None:
@@ -742,16 +749,17 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
         }
         private_scores: dict[str, int] = {}
         duplicate_counts: dict[str, int] = {}
-        for email, owner in BENCHMARK_USERS:
+        for owner, email in BENCHMARK_USERS:
             private_response, _ = request(
                 client,
                 "/api/opportunities/page?q=Synthetic%20Private%20Robotics%20Internship&page_size=5",
                 identity_headers(email, owner), report=report,
             )
             private_items = private_response.json().get("items", []) if private_response.status_code == 200 else []
-            if len(private_items) != 1 or private_items[0].get("fit_score") is None:
+            private_item = next((item for item in private_items if item.get("id") == expected["private_job_ids"][owner]), None)
+            if private_item is None or private_item.get("fit_score") is None:
                 raise RuntimeError(f"Private evaluation was not current for {owner}.")
-            private_scores[owner] = private_items[0]["fit_score"]
+            private_scores[owner] = private_item["fit_score"]
             duplicate_response, _ = request(
                 client,
                 "/api/opportunities/page?q=Robotics%20Embedded%20Internship&page_size=5",
@@ -840,7 +848,7 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
                 "/api/opportunities/page?q=Synthetic%20Incremental%20Firmware%20Internship"
                 "&program_type=Research%20Internship&page_size=1"
             )
-            for email, owner in BENCHMARK_USERS:
+            for owner, email in BENCHMARK_USERS:
                 queued_response, _ = request(client, incremental_query, identity_headers(email, owner), report=report)
                 if queued_response.status_code != 200 or not queued_response.json().get("items"):
                     raise RuntimeError("New opportunity did not enter the per-profile evaluation path.")
@@ -855,7 +863,7 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
             incremental_scores = []
             expected_api_id = public_opportunity_api_id(incremental_id)
             returned_api_ids = []
-            for email, owner in BENCHMARK_USERS:
+            for owner, email in BENCHMARK_USERS:
                 evaluated, _ = request(client, incremental_query, identity_headers(email, owner), report=report)
                 items = evaluated.json().get("items", []) if evaluated.status_code == 200 else []
                 returned_api_ids.append(items[0].get("id") if len(items) == 1 else None)
@@ -909,7 +917,7 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
                     identity_headers(email, owner),
                     report=report,
                 )
-                for email, owner in BENCHMARK_USERS
+                for owner, email in BENCHMARK_USERS
             ]
             concurrent_results = [future.result() for future in futures]
         concurrent = [response for response, _elapsed in concurrent_results]
@@ -1058,7 +1066,7 @@ def main() -> int:
                 except httpx.HTTPError:
                     time.sleep(1)
             restarted, elapsed = request(client, "/api/stats", identity_headers(EMAIL_A, OWNER_A), report=report)
-        expected_final_size = sizes[-1] + len(BENCHMARK_USERS) + (1 if sizes[-1] == 10000 else 0)
+        expected_final_size = sizes[-1] + 1 + (1 if sizes[-1] == 10000 else 0)
         if restarted.status_code != 200 or restarted.json()["opportunity_catalog"]["total_unique"] != expected_final_size:
             raise RuntimeError("Persistent PostgreSQL catalog did not survive full backend restart.")
         persisted_scores = report["scale"][-1]["score_persistence_snapshot"]
@@ -1069,7 +1077,7 @@ def main() -> int:
         after_restart = []
         observed_scores = []
         with httpx.Client() as client:
-            for email, owner in BENCHMARK_USERS[:2]:
+            for owner, email in BENCHMARK_USERS[:2]:
                 response, _ = request(client, score_query, identity_headers(email, owner), report=report)
                 items = response.json().get("items", []) if response.status_code == 200 else []
                 observed_scores.append({
@@ -1096,22 +1104,23 @@ def main() -> int:
             raise RuntimeError(f"Profile-specific public scores were unavailable after backend restart: {report['restart_score_check']}.")
         private_restart = []
         with httpx.Client() as client:
-            third_email, third_owner = BENCHMARK_USERS[2]
+            third_owner, third_email = BENCHMARK_USERS[2]
             third_response, _ = request(
                 client, score_query, identity_headers(third_email, third_owner), report=report,
             )
             third_items = third_response.json().get("items", []) if third_response.status_code == 200 else []
             if len(third_items) != 1 or third_items[0].get("fit_score") is None:
                 raise RuntimeError("Third user's public score did not persist across backend restart.")
-            for email, owner in BENCHMARK_USERS:
+            for owner, email in BENCHMARK_USERS:
                 response, _ = request(
                     client,
-                    "/api/opportunities/page?q=Synthetic%20Private%20Robotics%20Internship&page_size=1",
+                    "/api/opportunities/page?q=Synthetic%20Private%20Robotics%20Internship&page_size=5",
                     identity_headers(email, owner), report=report,
                 )
                 items = response.json().get("items", []) if response.status_code == 200 else []
+                private_item = next((item for item in items if item.get("id") == expected["private_job_ids"][owner]), None)
                 private_restart.append({"owner": owner, "status": response.status_code,
-                                        "score": items[0].get("fit_score") if items else None})
+                                        "score": private_item.get("fit_score") if private_item else None})
         if any(item["status"] != 200 or item["score"] is None for item in private_restart):
             raise RuntimeError(f"Private evaluations did not persist across restart: {private_restart}")
         report["restart"] = {"status": "passed", "cold_summary_ms": round(elapsed * 1000, 1), "memory_mib": round(memory_mib(), 1)}

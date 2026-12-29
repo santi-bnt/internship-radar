@@ -428,7 +428,10 @@ def test_smoke_mode_skips_scale_expansion_and_sustained_soak(monkeypatch):
 
     def seed(size):
         seeded_sizes.append(size)
-        return {"total": size}
+        return {
+            "total": size,
+            "private_job_ids": {soak.OWNER_A: 10, soak.OWNER_B: 11, soak.OWNER_C: 12},
+        }
 
     def check_scale(size, _expected, report):
         report["scale"].append({
@@ -442,9 +445,11 @@ def test_smoke_mode_skips_scale_expansion_and_sustained_soak(monkeypatch):
         if path == "/health":
             return Response({"status": "ok"}), 0.01
         if path == "/api/stats":
-            return Response({"opportunity_catalog": {"total_unique": 1415}}), 0.01
+            return Response({"opportunity_catalog": {"total_unique": 1413}}), 0.01
         owner = _payload(headers["x-user-identity"])["sub"]
         score = 67 if owner == soak.OWNER_A else 59
+        if "Synthetic%20Private%20Robotics%20Internship" in path:
+            return Response({"items": [{"id": {soak.OWNER_A: 10, soak.OWNER_B: 11, soak.OWNER_C: 12}[owner], "fit_score": score}]}), 0.01
         return Response({"items": [{"id": -1, "fit_score": score}]}), 0.01
 
     monkeypatch.setattr(soak, "seed_database", seed)
@@ -522,22 +527,22 @@ def test_full_benchmark_flow_handles_all_simulated_http_responses(monkeypatch, c
                 return Response({"status": "ok"})
             if route == "/api/stats":
                 return Response({"opportunity_catalog": {
-                    "total_unique": 1415,
-                    "private_unique": 3,
-                    "shared_unique": 1412,
-                    "by_country": {"Mexico": 44},
-                    "guadalajara_zmg": 22,
-                    "public_verified_open": 10,
+                    "total_unique": 1413,
+                    "private_unique": 2,
+                    "shared_unique": 1411,
+                    "by_country": {"Mexico": 43},
+                    "guadalajara_zmg": 21,
+                    "public_verified_open": 9,
                 }})
             if route == "/api/opportunities/page":
                 if query.get("favorite") == ["true"]:
                     total = 2 if owner == soak.OWNER_A else 1
                 elif query.get("program_type") == ["Research Internship"]:
-                    total = 157
+                    total = 156
                 elif query.get("country") == ["Mexico"] and query.get("q") == ["Guadalajara"]:
-                    total = 22
+                    total = 21
                 elif query.get("country") == ["Mexico"]:
-                    total = 44
+                    total = 43
                 elif query.get("country") == ["United States"]:
                     total = 356
                 elif query.get("country") == ["Canada"]:
@@ -545,8 +550,9 @@ def test_full_benchmark_flow_handles_all_simulated_http_responses(monkeypatch, c
                 else:
                     total = 1
                 score = 67 if owner == soak.OWNER_A else 59
+                item_id = {soak.OWNER_A: 10, soak.OWNER_B: 11, soak.OWNER_C: 12}[owner] if "Synthetic%20Private%20Robotics%20Internship" in url else -1
                 return Response({"total": total, "items": [{
-                    "id": -1, "fit_score": score, "notes": "", "status": "Unknown",
+                    "id": item_id, "fit_score": score, "notes": "", "status": "Unknown",
                     "official_url": "https://example.test/opportunities/1412/0",
                 }] if total else []})
             if route == "/api/applications":
@@ -581,13 +587,13 @@ def test_full_benchmark_flow_handles_all_simulated_http_responses(monkeypatch, c
     simulated_client = SimulatedClient()
     fake_time = FakeTime(soak.time.perf_counter)
     expected = {
-        "Mexico": 44, "United States": 356, "Canada": 291,
-        "Guadalajara ZMG": 22, "verified_open": 10, "research": 157,
+        "Mexico": 43, "United States": 356, "Canada": 291,
+        "Guadalajara ZMG": 21, "verified_open": 9, "research": 156,
         "private_job_ids": {soak.OWNER_A: 10},
     }
     monkeypatch.setattr(soak.httpx, "Client", lambda: simulated_client)
     monkeypatch.setattr(soak, "time", fake_time)
-    monkeypatch.setattr(soak, "seed_database", lambda _size: expected | {"private_job_ids": {soak.OWNER_A: 10}})
+    monkeypatch.setattr(soak, "seed_database", lambda _size: expected | {"private_job_ids": {soak.OWNER_A: 10, soak.OWNER_B: 11, soak.OWNER_C: 12}})
     monkeypatch.setattr(soak, "start_backend", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(soak, "capture_container_diagnostics", lambda *_args: None)
     monkeypatch.setattr(soak, "record_last_measurement", lambda *_args: None)
