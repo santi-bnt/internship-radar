@@ -14,13 +14,18 @@ from sqlalchemy.orm import Session
 
 from app.db.session import Base
 from app.models import (
+    Job,
     PublicOpportunity,
     PublicOpportunityEvaluation,
     PublicOpportunityEvaluationJob,
     ResumeProfile,
     UserProfile,
 )
-from app.services.public_opportunity_evaluations import ALGORITHM_VERSION, profile_version
+from app.services.public_opportunity_evaluations import (
+    ALGORITHM_VERSION,
+    private_opportunity_version,
+    profile_version,
+)
 from scripts.audit_public_evaluation_queue_readonly import audit_connection, audit_database
 
 
@@ -63,6 +68,18 @@ def test_read_only_audit_reports_aggregate_versions_progress_and_write_block():
                 ResumeProfile(user_id=owner, skills_json=["PRIVATE_FIXTURE_SKILL"], projects_json=[])
                 for owner in (owner_a, owner_b)
             ]
+            private_jobs = [
+                Job(
+                    owner_user_id=owner, source_name="audit-fixture",
+                    source_url=f"https://example.test/private-audit/{index}",
+                    company=f"Synthetic private company {index}", title=f"Synthetic private role {index}",
+                    country="Mexico", location="Synthetic location", status="saved",
+                    description="Synthetic private opportunity for read-only scoring audit.",
+                    apply_url=f"https://example.test/private-audit/apply/{index}",
+                    raw_data_hash=f"audit-private-{index}",
+                )
+                for index, owner in enumerate((owner_a, owner_b))
+            ]
             opportunities = [
                 PublicOpportunity(
                     source_key="audit-fixture", external_key=f"public-{index}",
@@ -76,7 +93,7 @@ def test_read_only_audit_reports_aggregate_versions_progress_and_write_block():
                 )
                 for index in range(3)
             ]
-            db.add_all([*profiles, *resumes, *opportunities])
+            db.add_all([*profiles, *resumes, *private_jobs, *opportunities])
             db.flush()
             profiles_by_owner = {item.owner_user_id: item for item in profiles}
             resumes_by_owner = {item.user_id: item for item in resumes}
@@ -84,6 +101,7 @@ def test_read_only_audit_reports_aggregate_versions_progress_and_write_block():
                 owner: profile_version(profiles_by_owner[owner], resumes_by_owner[owner])
                 for owner in (owner_a, owner_b)
             }
+            private_versions = {job.id: private_opportunity_version(job) for job in private_jobs}
             current_opportunity = opportunities[0]
             expired_opportunity = opportunities[1]
             stale_opportunity = opportunities[2]
@@ -109,6 +127,20 @@ def test_read_only_audit_reports_aggregate_versions_progress_and_write_block():
                     recommendation="Review", result={}, evaluated_at=now - timedelta(days=2),
                     valid_until=None,
                 ),
+                PublicOpportunityEvaluation(
+                    owner_user_id=owner_a, job_id=private_jobs[0].id,
+                    profile_version=versions[owner_a], opportunity_version=private_versions[private_jobs[0].id],
+                    algorithm_version=ALGORITHM_VERSION, score=67, eligibility_status="ELIGIBLE",
+                    recommendation="Review", result={"synthetic": True}, evaluated_at=now,
+                    valid_until=now + timedelta(days=1),
+                ),
+                PublicOpportunityEvaluation(
+                    owner_user_id=owner_b, job_id=private_jobs[1].id,
+                    profile_version=versions[owner_b], opportunity_version="stale-private-opportunity-version",
+                    algorithm_version=ALGORITHM_VERSION, score=40, eligibility_status="UNKNOWN",
+                    recommendation="Review", result={"synthetic": True}, evaluated_at=now,
+                    valid_until=now + timedelta(days=1),
+                ),
                 PublicOpportunityEvaluationJob(
                     owner_user_id=owner_a, public_opportunity_id=current_opportunity.id,
                     profile_version=versions[owner_a], opportunity_version=current_opportunity.payload_hash,
@@ -133,6 +165,18 @@ def test_read_only_audit_reports_aggregate_versions_progress_and_write_block():
                     algorithm_version=ALGORITHM_VERSION, status="failed", attempts=2,
                     available_at=now - timedelta(seconds=1), created_at=now, updated_at=now,
                 ),
+                PublicOpportunityEvaluationJob(
+                    owner_user_id=owner_a, job_id=private_jobs[0].id,
+                    profile_version=versions[owner_a], opportunity_version=private_versions[private_jobs[0].id],
+                    algorithm_version=ALGORITHM_VERSION, status="completed", attempts=1,
+                    available_at=now, created_at=now, updated_at=now,
+                ),
+                PublicOpportunityEvaluationJob(
+                    owner_user_id=owner_b, job_id=private_jobs[1].id,
+                    profile_version=versions[owner_b], opportunity_version="stale-private-opportunity-version",
+                    algorithm_version=ALGORITHM_VERSION, status="queued", attempts=1,
+                    available_at=now, created_at=now, updated_at=now,
+                ),
             ])
             db.commit()
             original_title = current_opportunity.title
@@ -150,20 +194,27 @@ def test_read_only_audit_reports_aggregate_versions_progress_and_write_block():
         assert report["users_with_evaluable_profiles"] == 2
         assert report["public_opportunities"] == 3
         assert report["evaluations"] == {
-            "total": 3,
-            "current": 1,
+            "total": 5,
+            "current": 2,
+            "public_current": 1,
+            "private_current": 1,
             "expired_by_valid_until": 1,
-            "version_stale": 1,
-            "version_discrepancies": {"algorithm": 1, "multiple": 1, "opportunity": 1, "profile": 1},
+            "version_stale": 2,
+            "private_version_stale": 1,
+            "version_discrepancies": {"algorithm": 1, "multiple": 1, "opportunity": 2, "profile": 1},
         }
-        assert report["jobs"]["queued"] == 1
+        assert report["jobs"]["total"] == 6
+        assert report["jobs"]["public_targets"] == 4
+        assert report["jobs"]["private_targets"] == 2
+        assert report["jobs"]["private_version_stale"] == 1
+        assert report["jobs"]["queued"] == 2
         assert report["jobs"]["processing"] == 1
-        assert report["jobs"]["completed"] == 1
+        assert report["jobs"]["completed"] == 2
         assert report["jobs"]["failed"] == 1
         assert report["jobs"]["expired_leases"] == 1
         assert report["jobs"]["retry_ready"] == 1
         assert report["jobs"]["version_discrepancies"] == {
-            "algorithm": 1, "multiple": 1, "opportunity": 1, "profile": 1,
+            "algorithm": 1, "multiple": 1, "opportunity": 2, "profile": 1,
         }
         assert report["initial_evaluations_remaining_estimate"] == 5
         assert report["anonymous_progress_distribution"] == {

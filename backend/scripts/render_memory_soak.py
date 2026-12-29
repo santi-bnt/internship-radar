@@ -219,6 +219,11 @@ def seed_database(size: int) -> dict[str, int]:
         ])
         db.add_all(rows)
         db.flush()
+        # Copy primitive identifiers before commit expires mapped objects and
+        # before the Session closes; the report uses them after this block.
+        private_job_ids = {
+            owner: job.id for (owner, _email), job in zip(BENCHMARK_USERS, private_jobs)
+        }
         db.add_all([
             PublicOpportunityTracking(owner_user_id=OWNER_A, public_opportunity_id=rows[0].id, details={"favorite": True, "notes": "synthetic private note"}),
             PublicOpportunityTracking(owner_user_id=OWNER_B, public_opportunity_id=rows[0].id, details={"favorite": False}),
@@ -230,7 +235,7 @@ def seed_database(size: int) -> dict[str, int]:
         db.commit()
     return {**expected, "Guadalajara ZMG": zmg, "total": size, "verified_open": 10,
             "research": len(range(0, size, 9)),
-            "private_job_ids": {owner: job.id for (owner, _email), job in zip(BENCHMARK_USERS, private_jobs)}}
+            "private_job_ids": private_job_ids}
 
 
 def identity_headers(email: str, owner: str) -> dict[str, str]:

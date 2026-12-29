@@ -119,6 +119,14 @@ def _personal_snapshot(engine, ids: tuple[int, int, int]) -> dict[str, tuple]:
 def test_revision_40_path_reaches_45_without_changing_existing_rows(isolated_postgres, initial_revision):
     engine = isolated_postgres
     _make_revision_schema(engine, initial_revision)
+    # This schema is built from current ORM metadata, so jobs already has the
+    # exact composite unique key that revision 45 needs. The migration must
+    # accept the equivalent constraint and its downgrade must leave it intact.
+    preexisting_job_unique = next(
+        item for item in inspect(engine).get_unique_constraints("jobs")
+        if item["name"] == "uq_jobs_id_owner_user"
+    )
+    assert tuple(preexisting_job_unique["column_names"]) == ("id", "owner_user_id")
     ids = _insert_personal_fixture(engine)
     before = _personal_snapshot(engine, ids)
 
@@ -151,6 +159,11 @@ def test_revision_40_path_reaches_45_without_changing_existing_rows(isolated_pos
         assert inspector.has_table("public_opportunity_evaluation_jobs")
         assert inspector.has_table("public_opportunity_revalidation_jobs")
         assert inspector.get_indexes("public_opportunities")
+        job_uniques = {
+            item["name"]: tuple(item["column_names"])
+            for item in inspector.get_unique_constraints("jobs")
+        }
+        assert job_uniques["uq_jobs_id_owner_user"] == ("id", "owner_user_id")
         tracking_uniques = {
             constraint["name"] for constraint in inspector.get_unique_constraints("public_opportunity_tracking")
         }
@@ -158,6 +171,21 @@ def test_revision_40_path_reaches_45_without_changing_existing_rows(isolated_pos
             "uq_public_tracking_owner_opportunity",
             "uq_public_tracking_materialized_job",
         }
+
+    with engine.connect() as connection:
+        config.attributes["connection"] = connection
+        command.downgrade(config, "20261227_44")
+    after_downgrade = {
+        item["name"]: tuple(item["column_names"])
+        for item in inspect(engine).get_unique_constraints("jobs")
+    }
+    assert after_downgrade["uq_jobs_id_owner_user"] == ("id", "owner_user_id")
+    assert _personal_snapshot(engine, ids) == before
+
+    with engine.connect() as connection:
+        config.attributes["connection"] = connection
+        command.upgrade(config, "20261228_45")
+    assert _personal_snapshot(engine, ids) == before
 
 
 def test_revision_40_readonly_audit_rejects_sqlite():
