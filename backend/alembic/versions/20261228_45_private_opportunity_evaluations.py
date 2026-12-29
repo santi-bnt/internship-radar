@@ -58,6 +58,10 @@ def _drop_jobs_owner_unique_if_owned() -> None:
         raise RuntimeError(
             f"Existing {_JOBS_OWNER_UNIQUE} changed shape; refusing destructive downgrade."
         )
+    if bind.dialect.name != "postgresql":
+        # SQLite compatibility fixtures can verify preservation of a preexisting
+        # key, but cannot carry PostgreSQL's migration ownership comment.
+        return
     marker = bind.execute(sa.text(
         "SELECT obj_description(c.oid, 'pg_constraint') "
         "FROM pg_constraint AS c "

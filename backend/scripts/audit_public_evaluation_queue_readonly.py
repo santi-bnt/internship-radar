@@ -25,6 +25,7 @@ from app.models import (
 from app.services.public_opportunity_evaluations import (
     ALGORITHM_VERSION,
     MAX_ATTEMPTS,
+    _PRIVATE_JOB_FIELDS,
     _PROFILE_FIELDS,
     _RESUME_FIELDS,
     _aware,
@@ -114,35 +115,9 @@ def audit_connection(connection, *, now: datetime | None = None) -> dict[str, ob
         opportunity_count = len(opportunity_versions)
 
         private_rows = db.scalars(select(Job).options(load_only(
-            Job.id, Job.owner_user_id,
-            Job.title, Job.company, Job.country, Job.location, Job.remote_type, Job.remote_regions,
-            Job.duration, Job.description, Job.requirements, Job.preferred_qualifications,
-            Job.opportunity_type, Job.employment_type, Job.official_status, Job.verification_status,
-            Job.verification_method, Job.verified_from_source, Job.source_url, Job.official_apply_url,
-            Job.apply_url, Job.canonical_official_url, Job.last_verified_at, Job.posted_at,
-            Job.official_posted_at, Job.source_posted_at, Job.first_seen_at, Job.expires_at,
-            Job.recycled_posting, Job.is_active, Job.is_target_company, Job.company_priority_bonus,
-            Job.remote_scope, Job.remote_countries_allowed, Job.can_work_from_mexico,
-            Job.remote_from_mexico_allowed, Job.relocation_required, Job.job_requires_work_in_us,
+            Job.id, Job.owner_user_id, *(getattr(Job, name) for name in _PRIVATE_JOB_FIELDS),
         ))).all()
-        from types import SimpleNamespace
-
-        private_versions = {
-            row.id: private_opportunity_version(SimpleNamespace(**{
-                name: getattr(row, name) for name in (
-                    "title", "company", "country", "location", "remote_type", "remote_regions",
-                    "duration", "description", "requirements", "preferred_qualifications",
-                    "opportunity_type", "employment_type", "official_status", "verification_status",
-                    "verification_method", "verified_from_source", "source_url", "official_apply_url",
-                    "apply_url", "canonical_official_url", "last_verified_at", "posted_at",
-                    "official_posted_at", "source_posted_at", "first_seen_at", "expires_at",
-                    "recycled_posting", "is_active", "is_target_company", "company_priority_bonus",
-                    "remote_scope", "remote_countries_allowed", "can_work_from_mexico",
-                    "remote_from_mexico_allowed", "relocation_required", "job_requires_work_in_us",
-                )
-            }))
-            for row in private_rows
-        }
+        private_versions = {row.id: private_opportunity_version(row) for row in private_rows}
         private_owners = {row.id: row.owner_user_id for row in private_rows}
 
         evaluation_rows = db.execute(select(

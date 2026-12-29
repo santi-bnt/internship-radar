@@ -56,7 +56,7 @@ def revision_44_postgres():
         if owner_unique is not None:
             jobs.constraints.remove(owner_unique)
         revision_40.create_all(engine)
-        with engine.connect() as connection:
+        with engine.begin() as connection:
             config.attributes["connection"] = connection
             connection.exec_driver_sql(
                 "CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL PRIMARY KEY)"
@@ -65,6 +65,10 @@ def revision_44_postgres():
                 "INSERT INTO alembic_version (version_num) VALUES ('20261112_40')"
             )
             command.upgrade(config, "20261227_44")
+            revision = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+            if revision != "20261227_44" or not inspect(connection).has_table("public_opportunities"):
+                raise AssertionError("Revision 44 catalog migration did not complete inside its transaction.")
+        _assert_revision_committed(engine, "20261227_44")
         yield engine, config
     finally:
         engine.dispose()
@@ -89,6 +93,31 @@ def _snapshot(engine, table_names: tuple[str, ...]) -> dict[str, tuple[tuple, ..
             table = Table(name, MetaData(), autoload_with=connection)
             result[name] = tuple(tuple(row) for row in connection.execute(select(table)).all())
         return result
+
+
+def _snapshot_columns(engine, table_name: str, column_names: tuple[str, ...]) -> tuple[tuple, ...]:
+    with engine.connect() as connection:
+        table = Table(table_name, MetaData(), autoload_with=connection)
+        return tuple(tuple(row) for row in connection.execute(select(*(table.c[name] for name in column_names))).all())
+
+
+def _assert_revision_committed(engine, expected_revision: str) -> None:
+    with engine.connect() as connection:
+        revision = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+        if revision != expected_revision:
+            raise AssertionError(f"Expected Alembic revision {expected_revision}, found {revision}.")
+        if not inspect(connection).has_table("public_opportunities"):
+            raise AssertionError("Committed public_opportunities table is missing.")
+
+
+def _apply_revision(engine, config, operation, target: str, expected_revision: str) -> None:
+    with engine.begin() as connection:
+        config.attributes["connection"] = connection
+        operation(config, target)
+        revision = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+        if revision != expected_revision or not inspect(connection).has_table("public_opportunities"):
+            raise AssertionError(f"Migration did not reach schema revision {expected_revision}.")
+    _assert_revision_committed(engine, expected_revision)
 
 
 def test_revision_44_to_45_postgres_preserves_history_and_worker_converges(revision_44_postgres, monkeypatch):
@@ -141,14 +170,19 @@ def test_revision_44_to_45_postgres_preserves_history_and_worker_converges(revis
         db.commit()
         history_names = ("authorized_accounts", "user_profiles", "resume_profiles", "jobs", "applications",
                          "opportunity_tracking", "public_opportunities", "public_opportunity_tracking", "job_analyses",
-                         "public_opportunity_evaluations")
+                         )
         before = _snapshot(engine, history_names)
+        public_evaluation_columns = tuple(
+            column["name"] for column in inspect(engine).get_columns("public_opportunity_evaluations")
+        )
+        public_evaluations_before_upgrade = _snapshot_columns(
+            engine, "public_opportunity_evaluations", public_evaluation_columns
+        )
         private_a_id, duplicate_id, private_b_id, public_id = private_a.id, private_duplicate.id, private_b.id, public.id
 
-    with engine.connect() as connection:
-        config.attributes["connection"] = connection
-        command.upgrade(config, "20261228_45")
+    _apply_revision(engine, config, command.upgrade, "20261228_45", "20261228_45")
     assert _snapshot(engine, history_names) == before
+    assert _snapshot_columns(engine, "public_opportunity_evaluations", public_evaluation_columns) == public_evaluations_before_upgrade
     inspector = inspect(engine)
     for table_name in ("public_opportunity_evaluations", "public_opportunity_evaluation_jobs"):
         foreign_keys = inspector.get_foreign_keys(table_name)
@@ -253,9 +287,7 @@ def test_revision_44_to_45_postgres_preserves_history_and_worker_converges(revis
             "FROM public_opportunity_evaluations WHERE public_opportunity_id IS NOT NULL "
             "ORDER BY owner_user_id"
         )).all())
-    with engine.connect() as connection:
-        config.attributes["connection"] = connection
-        command.downgrade(config, "20261227_44")
+    _apply_revision(engine, config, command.downgrade, "20261227_44", "20261227_44")
     assert _snapshot(engine, downgrade_history_names) == before_downgrade_history
     with engine.connect() as connection:
         public_evaluations_after_downgrade = tuple(connection.execute(text(
@@ -265,9 +297,7 @@ def test_revision_44_to_45_postgres_preserves_history_and_worker_converges(revis
         )).all())
     assert public_evaluations_after_downgrade == public_evaluations_before_downgrade
     assert "job_id" not in {item["name"] for item in inspect(engine).get_columns("public_opportunity_evaluations")}
-    with engine.connect() as connection:
-        config.attributes["connection"] = connection
-        command.upgrade(config, "20261228_45")
+    _apply_revision(engine, config, command.upgrade, "20261228_45", "20261228_45")
     with engine.connect() as connection:
         assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261228_45"
         assert connection.execute(text("SELECT count(*) FROM public_opportunity_evaluations WHERE public_opportunity_id = :id"), {"id": public_id}).scalar_one() == 2
