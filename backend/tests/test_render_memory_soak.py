@@ -18,7 +18,7 @@ from app.core.config import settings
 from app.db.init_db import init_db
 from app.db.session import Base, SessionLocal, get_db
 from app.main import app
-from app.models import AuthorizedAccount, PublicOpportunity, ResumeProfile
+from app.models import AuthorizedAccount, Job, PublicOpportunity, ResumeProfile
 from app.security import identity
 from app.services.shared_opportunities import _profile_evaluation
 from scripts import render_memory_soak as soak
@@ -475,6 +475,20 @@ def test_smoke_mode_skips_scale_expansion_and_sustained_soak(monkeypatch):
 def test_shared_catalog_database_ids_use_public_api_identity_namespace():
     assert soak.public_opportunity_api_id(1) == -1
     assert soak.public_opportunity_api_id(14_122) == -14_122
+
+
+def test_seed_database_returns_private_job_ids_after_session_closes(monkeypatch):
+    test_engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    monkeypatch.setattr(soak, "engine", test_engine)
+    monkeypatch.setattr(soak, "reset_database_schema", lambda: Base.metadata.drop_all(test_engine))
+    try:
+        seeded = soak.seed_database(3)
+        private_job_ids = seeded["private_job_ids"]
+        assert set(private_job_ids) == {owner for owner, _email in soak.BENCHMARK_USERS}
+        with Session(test_engine) as db:
+            assert all(db.get(Job, job_id) is not None for job_id in private_job_ids.values())
+    finally:
+        test_engine.dispose()
 
 
 def test_full_benchmark_flow_handles_all_simulated_http_responses(monkeypatch, capsys):

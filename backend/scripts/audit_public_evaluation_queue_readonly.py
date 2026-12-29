@@ -187,7 +187,10 @@ def audit_connection(connection, *, now: datetime | None = None) -> dict[str, ob
                 private_current_evaluations += 1
             else:
                 public_current_evaluations += 1
-            if row.owner_user_id in evaluable_owners:
+            # Bootstrap progress measures public catalog coverage. Private job
+            # evaluations are reported separately and must not advance a
+            # user's public opportunity progress bucket.
+            if not is_private and row.owner_user_id in evaluable_owners:
                 current_evaluations_by_owner[row.owner_user_id] += 1
 
         job_rows = db.execute(select(
