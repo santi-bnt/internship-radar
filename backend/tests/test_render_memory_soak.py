@@ -442,7 +442,7 @@ def test_smoke_mode_skips_scale_expansion_and_sustained_soak(monkeypatch):
         if path == "/health":
             return Response({"status": "ok"}), 0.01
         if path == "/api/stats":
-            return Response({"opportunity_catalog": {"total_unique": 1413}}), 0.01
+            return Response({"opportunity_catalog": {"total_unique": 1415}}), 0.01
         owner = _payload(headers["x-user-identity"])["sub"]
         score = 67 if owner == soak.OWNER_A else 59
         return Response({"items": [{"id": -1, "fit_score": score}]}), 0.01
@@ -522,8 +522,8 @@ def test_full_benchmark_flow_handles_all_simulated_http_responses(monkeypatch, c
                 return Response({"status": "ok"})
             if route == "/api/stats":
                 return Response({"opportunity_catalog": {
-                    "total_unique": 1413,
-                    "private_unique": 1,
+                    "total_unique": 1415,
+                    "private_unique": 3,
                     "shared_unique": 1412,
                     "by_country": {"Mexico": 44},
                     "guadalajara_zmg": 22,

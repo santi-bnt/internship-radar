@@ -647,9 +647,11 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
             record_last_measurement(report)
             if key == "stats":
                 summary = data["opportunity_catalog"]
-                if summary["total_unique"] != size + 1 or summary["by_country"].get("Mexico") != expected["Mexico"]:
+                private_count = len(BENCHMARK_USERS)
+                expected_unique = size + private_count
+                if summary["total_unique"] != expected_unique or summary["by_country"].get("Mexico") != expected["Mexico"]:
                     raise RuntimeError(f"Summary mismatch at size {size}.")
-                if summary["private_unique"] != 1 or summary["shared_unique"] != size:
+                if summary["private_unique"] != private_count or summary["shared_unique"] != size:
                     raise RuntimeError(f"Public/private opportunity identity counts mismatch at size {size}.")
                 if summary["guadalajara_zmg"] != expected["Guadalajara ZMG"]:
                     raise RuntimeError(f"Guadalajara ZMG mismatch at size {size}.")
@@ -1056,7 +1058,7 @@ def main() -> int:
                 except httpx.HTTPError:
                     time.sleep(1)
             restarted, elapsed = request(client, "/api/stats", identity_headers(EMAIL_A, OWNER_A), report=report)
-        expected_final_size = sizes[-1] + 1 + (1 if sizes[-1] == 10000 else 0)
+        expected_final_size = sizes[-1] + len(BENCHMARK_USERS) + (1 if sizes[-1] == 10000 else 0)
         if restarted.status_code != 200 or restarted.json()["opportunity_catalog"]["total_unique"] != expected_final_size:
             raise RuntimeError("Persistent PostgreSQL catalog did not survive full backend restart.")
         persisted_scores = report["scale"][-1]["score_persistence_snapshot"]
