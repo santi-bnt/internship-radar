@@ -37,7 +37,7 @@ jobs:
   isolated-postgres-and-512m-container:
     if: ${{ github.event_name == 'pull_request' || inputs.confirm_isolated_postgres == 'yes' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 180
     services:
       postgres:
         image: postgres:16

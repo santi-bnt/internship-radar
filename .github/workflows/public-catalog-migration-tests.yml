@@ -10,6 +10,7 @@ on:
       - "backend/scripts/verify_public_catalog_migration_clone.py"
       - "backend/scripts/revalidate_public_opportunities.py"
       - "backend/tests/test_public_catalog_*.py"
+      - "backend/tests/test_revision_45_postgres.py"
       - "backend/tests/test_public_opportunity_catalog.py"
       - "backend/tests/test_priority_geography_postgres.py"
       - "backend/tests/test_cloud_automation_postgres.py"
@@ -122,6 +123,11 @@ jobs:
           tests/test_public_catalog_migration_preflight.py
           tests/test_public_catalog_revision_40_compatibility.py
           tests/test_discovery_automation_scope.py
+      - name: Exercise revision 44 to 45 preservation, constraints, private scoring, recovery and re-upgrade
+        working-directory: backend
+        env:
+          TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/internship_radar_test
+        run: python -m pytest -q -p no:cacheprovider tests/test_revision_45_postgres.py
       - name: Test shared opportunity projection on isolated PostgreSQL
         working-directory: backend
         env:

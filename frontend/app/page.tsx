@@ -429,24 +429,14 @@ export default function DashboardPage() {
           <div><h2 id="priority-queue-title"><Siren size={17} /> Priority queue</h2><p>Your strongest actionable matches, ranked by current score and eligibility.</p></div>
           <Link className="text-link" href={`/opportunities?${priorityParams.toString()}`}>See all {priorityJobs.total.toLocaleString()} results</Link>
         </div>
-        {priorityJobs.items.length ? <div className="priority-list" role="list" aria-label="Top actionable opportunities">
-          {priorityJobs.items.map((item, index) => {
-            const manual = item.priority_reasons?.some((reason) => reason === "Pinned by you" || reason.startsWith("Marked "));
-            const deadline = item.deadline_at || item.deadline;
-            return <article className="priority-row" role="listitem" key={item.id}>
-              <span className="priority-position">{index + 1}</span>
-              <div className="priority-role"><div className="priority-company-line"><strong>{item.organization}</strong>{manual && <span className="manual-priority-badge">Your priority</span>}</div><Link href={`/opportunities/${item.id}`}>{item.program}</Link></div>
-              <span className="priority-location">{item.location || [item.city, item.country].filter(Boolean).join(", ") || "Location unknown"}</span>
-              <span className="priority-kind">{item.program_type}</span>
-              <strong className="priority-fit">{item.fit_score === null ? "Pending" : `${item.fit_score} fit`}</strong>
-              <span className={`priority-eligibility ${item.profile_evaluation?.eligibility_status === "ELIGIBLE" ? "is-eligible" : ""}`}>{item.profile_evaluation?.eligibility_status === "ELIGIBLE" ? "Eligible" : item.profile_evaluation?.eligibility_status === "LIKELY_ELIGIBLE" ? "Likely eligible" : item.profile_evaluation?.eligibility_status === "LIKELY_INELIGIBLE" ? "Possible mismatch" : "Eligibility unknown"}</span>
-              <span className="priority-app-state"><span>{item.application_status || "Not applied"}</span><small>{item.current_publication_status || "Unknown"} posting</small></span>
-              {deadline && <span className="priority-deadline">Due {formatDate(deadline)}</span>}
-              <Link className="priority-detail-link" href={`/opportunities/${item.id}`} aria-label={`View ${item.program}`}>Details</Link>
-              {item.priority_reasons?.length ? <small className="priority-reasons">{item.priority_reasons.join(" · ")}</small> : null}
-            </article>;
-          })}
-        </div> : <p className="muted">{loading ? "Loading ranked opportunities…" : (catalog?.evaluation_queue.pending ?? 0) > 0 ? "Your personalized evaluations are pending. Recommendations will appear when current scores are ready." : "No actionable opportunities match the current filters."}</p>}
+        <UnifiedOpportunityTable
+          opportunities={priorityJobs.items}
+          empty={loading
+            ? "Loading ranked opportunities…"
+            : (catalog?.evaluation_queue.pending ?? 0) > 0
+              ? "Your personalized evaluations are pending. Recommendations will appear when current scores are ready."
+              : "No actionable opportunities match the current filters."}
+        />
       </section>
 
       <section className="content-section">

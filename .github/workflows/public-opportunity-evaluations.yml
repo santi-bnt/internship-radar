@@ -58,7 +58,7 @@ jobs:
               revision = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
               required = {"public_opportunities", "public_opportunity_tracking", "public_opportunity_evaluations", "public_opportunity_evaluation_jobs", "public_opportunity_revalidation_jobs"}
               missing = required - set(inspect(connection).get_table_names())
-              if revision != "20261227_44" or missing:
+              if revision != "20261228_45" or missing:
                   raise SystemExit(f"Schema preflight rejected: revision={revision!r}, missing_tables={sorted(missing)}")
               for table in ("public_opportunity_evaluations", "public_opportunity_evaluation_jobs", "public_opportunity_revalidation_jobs"):
                   access = connection.execute(text(

@@ -64,7 +64,7 @@ def test_discovery_catalog_import_durable_personal_scoring_and_opportunity_surfa
     with engine.begin() as connection:
         connection.execute(text("CREATE TABLE IF NOT EXISTS alembic_version (version_num VARCHAR(32) NOT NULL)"))
         connection.execute(text("DELETE FROM alembic_version"))
-        connection.execute(text("INSERT INTO alembic_version (version_num) VALUES ('20261227_44')"))
+        connection.execute(text("INSERT INTO alembic_version (version_num) VALUES ('20261228_45')"))
     require_production_catalog_database(engine)
     owner = settings.effective_primary_user_id
     other = JOSHUA_USER_ID

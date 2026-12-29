@@ -18,8 +18,8 @@ def require_production_catalog_database(engine) -> None:
         raise RuntimeError("Production catalog and persistent evaluation schema are incomplete; apply reviewed migrations first")
     with engine.connect() as connection:
         revisions = connection.execute(text("SELECT version_num FROM alembic_version")).scalars().all()
-    if revisions != ["20261227_44"]:
-        raise RuntimeError("Production catalog automation requires Alembic revision 20261227_44")
+    if revisions != ["20261228_45"]:
+        raise RuntimeError("Production catalog automation requires Alembic revision 20261228_45")
     from app.services.public_opportunity_catalog import validate_public_catalog_schema
     from app.services.shared_opportunities import validate_tracking_schema
     from app.services.shared_opportunities import validate_evaluation_schema

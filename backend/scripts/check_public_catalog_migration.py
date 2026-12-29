@@ -11,6 +11,7 @@ TARGET_PREDECESSORS = {
     "20261223_42": {"20261222_41"},
     "20261226_43": {"20261223_42"},
     "20261227_44": {"20261226_43"},
+    "20261228_45": {"20261227_44"},
 }
 
 
@@ -72,6 +73,26 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("Revisions 41, 42 and 43 must exist before public revalidation queue")
         if "public_opportunity_revalidation_jobs" in tables:
             raise SystemExit("Public revalidation queue already exists; inspect partial state instead of applying revision 44")
+    elif args.target == "20261228_45":
+        required = {
+            "jobs", "public_opportunities", "public_opportunity_evaluations",
+            "public_opportunity_evaluation_jobs", "public_opportunity_revalidation_jobs",
+        }
+        if not required.issubset(tables):
+            raise SystemExit("Revisions 41–44 must exist before private durable opportunity scoring")
+        evaluation_columns = {}
+        for table in ("public_opportunity_evaluations", "public_opportunity_evaluation_jobs"):
+            columns = {column["name"] for column in inspector.get_columns(table)}
+            evaluation_columns[table] = columns
+            if "job_id" in columns:
+                raise SystemExit("Private evaluation target columns already exist; inspect partial state instead of applying revision 45")
+            foreign_keys = inspector.get_foreign_keys(table)
+            if any(tuple(key["constrained_columns"]) == ("job_id", "owner_user_id") for key in foreign_keys):
+                raise SystemExit("Private evaluation ownership constraint already exists; inspect partial state instead of applying revision 45")
+        if "job_id" not in evaluation_columns["public_opportunity_evaluations"]:
+            constraints = inspector.get_check_constraints("public_opportunity_evaluations")
+            if any(item["name"] == "ck_opportunity_evaluation_score_range" for item in constraints):
+                raise SystemExit("Private evaluation score-range constraint already exists; inspect partial state instead of applying revision 45")
     elif args.target == "20261104_33":
         required_job_columns = {"owner_user_id", "source_name", "source_url", "external_id", "description", "first_seen_at", "last_seen_at", "last_checked_at"}
         if "jobs" not in tables or not required_job_columns.issubset({column["name"] for column in inspector.get_columns("jobs")}):

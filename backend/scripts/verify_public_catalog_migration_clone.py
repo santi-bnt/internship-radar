@@ -30,7 +30,7 @@ def main() -> int:
     config.set_main_option("script_location", str(ROOT / "alembic"))
     with engine.connect() as connection:
         config.attributes["connection"] = connection
-        command.upgrade(config, "20261227_44")
+        command.upgrade(config, "20261228_45")
 
     after = schema_fingerprint(engine, excluded_tables=PUBLIC_CATALOG_TABLES)
     if before["digest"] != after["digest"]:
@@ -42,8 +42,8 @@ def main() -> int:
         version = connection.execute(
             text("SELECT version_num FROM public.alembic_version ORDER BY version_num")
         ).scalars().all()
-        if version != ["20261227_44"]:
-            raise SystemExit(f"Schema-only clone ended at {version!r}; expected revision 20261227_44.")
+        if version != ["20261228_45"]:
+            raise SystemExit(f"Schema-only clone ended at {version!r}; expected revision 20261228_45.")
         inspector = inspect(connection)
         if not PUBLIC_CATALOG_TABLES.issubset(set(inspector.get_table_names(schema="public"))):
             raise SystemExit("The expected public catalog tables were not created in the clone.")
@@ -51,11 +51,16 @@ def main() -> int:
     validate_public_catalog_schema(engine)
     validate_tracking_schema(engine)
     validate_evaluation_schema(engine)
+    from app.services.public_opportunity_revalidation import revalidation_schema_problems
+
+    problems = revalidation_schema_problems(engine)
+    if problems:
+        raise SystemExit("Public revalidation queue schema is incomplete: " + "; ".join(problems))
     print(
-        "Schema-only Neon clone passed: 20261112_40 -> 20261227_44; "
+        "Schema-only Neon clone passed: 20261112_40 -> 20261228_45; "
         "all pre-existing structural fingerprints, including server defaults, are identical."
     )
-    print("Only four shared-catalog and owner-scoped evaluation tables were added; no user rows were cloned.")
+    print("Only five shared-catalog and owner-scoped evaluation tables were added; no user rows were cloned.")
     return 0
 
 

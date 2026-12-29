@@ -118,6 +118,7 @@ class UserProfile(Base):
 
 class Job(Base):
     __tablename__ = "jobs"
+    __table_args__ = (UniqueConstraint("id", "owner_user_id", name="uq_jobs_id_owner_user"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     owner_user_id: Mapped[str] = mapped_column(
