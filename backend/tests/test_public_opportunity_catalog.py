@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import Column, DateTime, Integer, MetaData, String, Table, create_engine, event, func, inspect, select, text
+from sqlalchemy import CheckConstraint, Column, DateTime, Float, ForeignKey, Integer, MetaData, String, Table, UniqueConstraint, create_engine, event, func, inspect, select, text
 from sqlalchemy.orm import Session
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
@@ -24,6 +24,7 @@ from app.services.public_opportunity_evaluations import (
     ALGORITHM_VERSION,
     enqueue_all_owners,
     enqueue_owner_evaluations,
+    private_opportunity_version,
     next_valid_until,
     profile_version,
     process_evaluation_batch,
@@ -782,7 +783,6 @@ def test_materialized_public_duplicate_uses_same_current_score_in_dashboard_and_
             program="Robotics intern", organization="Example", country="Mexico", city="Guadalajara",
             official_url="https://example.org/shared-score", description="Private saved snapshot",
         ))
-        job.analysis.effective_score = 99
         db.add(PublicOpportunityEvaluation(
             owner_user_id=owner, public_opportunity_id=public.id,
             profile_version=profile_version(profile, None), opportunity_version=public.payload_hash,
@@ -796,7 +796,6 @@ def test_materialized_public_duplicate_uses_same_current_score_in_dashboard_and_
         db.commit()
         private = dashboard.list_opportunities(db, owner)
         current_job_evaluation = shared_opportunities.current_profile_evaluations_for_jobs(db, owner, [job])[job.id]
-        stored_legacy_score = job.analysis.effective_score
         page = shared_opportunities.page_for_owner(db, owner, existing_jobs=private, page_size=10)
         summary = shared_opportunities.summary_for_owner(db, owner, existing_jobs=private)
         db.commit()
@@ -807,10 +806,64 @@ def test_materialized_public_duplicate_uses_same_current_score_in_dashboard_and_
     assert page["items"][0]["profile_evaluation"]["recommendation"] == "Review"
     assert current_job_evaluation["evaluation"]["score"] == 73
     assert current_job_evaluation["publication_status"] == "Unknown"
-    assert stored_legacy_score == 99  # response overlay does not rewrite the personal legacy snapshot
+    assert current_job_evaluation["evaluation"]["score"] == page["items"][0]["fit_score"]
     assert [(item["id"], item["fit_score"]) for item in summary["best_matches"]] == [
         (page["items"][0]["id"], 73),
     ]
+
+
+def test_private_job_evaluation_is_durable_owner_scoped_and_version_current(engine, monkeypatch):
+    owner, other_owner = "private-score-owner", "other-private-score-owner"
+    now = datetime(2026, 12, 28, 12, tzinfo=timezone.utc)
+    candidate = Job(
+        owner_user_id=owner, source_name="manual", source_url="https://private.example/role",
+        opportunity_type="job", status="saved", title="Python Internship", company="Example",
+        country="Mexico", location="Remote from Mexico", remote_type="Remote",
+        description="Python internship role", requirements="Python required", apply_url="https://private.example/role",
+        raw_data_hash="private-score-fixture",
+    )
+    with Session(engine) as db:
+        db.add_all([_ready_profile(owner), _ready_profile(other_owner), candidate])
+        db.commit()
+        expected_version = private_opportunity_version(candidate)
+        queued = enqueue_owner_evaluations(
+            db, owner, now=now, limit=1, include_public=False, private_job_ids={candidate.id},
+        )
+        db.commit()
+        queue = db.scalar(select(PublicOpportunityEvaluationJob).where(
+            PublicOpportunityEvaluationJob.owner_user_id == owner,
+            PublicOpportunityEvaluationJob.job_id == candidate.id,
+        ))
+        assert queued == {"stale": 1, "queued": 1}
+        assert queue is not None and queue.public_opportunity_id is None
+        assert queue.opportunity_version == expected_version
+        monkeypatch.setattr(shared_opportunities, "_private_job_evaluation", lambda *_args: {
+            "score": 82, "eligibility_status": "ELIGIBLE", "recommendation": "Apply Now",
+            "reasons": ["Synthetic current private score"], "matched_skills": ["Python"],
+            "missing_required_skills": [],
+        })
+        processed = process_evaluation_batch(db, batch_size=1, now=now)
+        assert processed == {"claimed": 1, "completed": 1, "retried": 0, "failed": 0}
+        evaluation = db.scalar(select(PublicOpportunityEvaluation).where(
+            PublicOpportunityEvaluation.owner_user_id == owner,
+            PublicOpportunityEvaluation.job_id == candidate.id,
+        ))
+        assert evaluation is not None and evaluation.score == 82
+        assert evaluation.public_opportunity_id is None
+        assert evaluation.opportunity_version == expected_version
+        projected = shared_opportunities.current_profile_evaluations_for_jobs(db, owner, [candidate])[candidate.id]
+        assert projected["fit_score"] == 82
+        assert projected["evaluation"]["calculation_status"] == "ready"
+        assert shared_opportunities.current_profile_evaluations_for_jobs(db, other_owner, [candidate]) == {}
+        unchanged = enqueue_owner_evaluations(
+            db, owner, now=now, limit=1, include_public=False, private_job_ids={candidate.id},
+        )
+        assert unchanged == {"stale": 0, "queued": 0}
+        candidate.description = "Changed source content invalidates the private score"
+        db.flush()
+        invalidated = shared_opportunities.current_profile_evaluations_for_jobs(db, owner, [candidate])[candidate.id]
+        assert invalidated["fit_score"] is None
+        assert invalidated["evaluation"]["calculation_status"] == "pending"
 
 
 def test_scoring_algorithm_version_change_requeues_persisted_results(engine):
@@ -1376,6 +1429,78 @@ def test_revision_43_migration_creates_owner_scoped_tables_and_constraints():
     assert {item["name"] for item in inspector.get_check_constraints("public_opportunity_evaluation_jobs")} == {
         "ck_public_evaluation_job_status", "ck_public_evaluation_job_attempts_nonnegative",
     }
+    engine.dispose()
+
+
+def test_revision_45_migration_extends_evaluations_and_downgrade_preserves_public_rows():
+    migration_path = Path(__file__).parents[1] / "alembic" / "versions" / "20261228_45_private_opportunity_evaluations.py"
+    spec = importlib.util.spec_from_file_location("private_evaluations_migration", migration_path)
+    migration = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(migration)
+    engine = create_engine("sqlite://")
+    metadata = MetaData()
+    jobs = Table(
+        "jobs", metadata, Column("id", Integer, primary_key=True),
+        Column("owner_user_id", String(160), nullable=False),
+    )
+    public = Table("public_opportunities", metadata, Column("id", Integer, primary_key=True))
+    metadata.create_all(engine)
+    with engine.begin() as connection:
+        migration_context = MigrationContext.configure(connection)
+        with Operations.context(migration_context):
+            evaluations = Table(
+                "public_opportunity_evaluations", metadata,
+                Column("id", Integer, primary_key=True), Column("owner_user_id", String(160), nullable=False),
+                Column("public_opportunity_id", Integer, ForeignKey("public_opportunities.id", ondelete="CASCADE"), nullable=False),
+                Column("profile_version", String(64), nullable=False), Column("opportunity_version", String(64), nullable=False),
+                Column("algorithm_version", String(64), nullable=False), Column("score", Float),
+                Column("eligibility_status", String(40), nullable=False), Column("recommendation", String(100), nullable=False),
+                Column("result", String, nullable=False), Column("evaluated_at", DateTime, nullable=False), Column("valid_until", DateTime),
+                UniqueConstraint("owner_user_id", "public_opportunity_id", name="uq_public_evaluation_owner_opportunity"),
+            )
+            evaluation_jobs = Table(
+                "public_opportunity_evaluation_jobs", metadata,
+                Column("id", Integer, primary_key=True), Column("owner_user_id", String(160), nullable=False),
+                Column("public_opportunity_id", Integer, ForeignKey("public_opportunities.id", ondelete="CASCADE"), nullable=False),
+                Column("profile_version", String(64), nullable=False), Column("opportunity_version", String(64), nullable=False),
+                Column("algorithm_version", String(64), nullable=False), Column("status", String(20), nullable=False),
+                Column("attempts", Integer, nullable=False), Column("available_at", DateTime, nullable=False),
+                Column("lease_until", DateTime), Column("last_error_code", String(80)),
+                Column("created_at", DateTime, nullable=False), Column("updated_at", DateTime, nullable=False),
+                UniqueConstraint("owner_user_id", "public_opportunity_id", name="uq_public_evaluation_job_owner_opportunity"),
+                CheckConstraint("status IN ('queued', 'processing', 'completed', 'failed')", name="ck_public_evaluation_job_status"),
+                CheckConstraint("attempts >= 0", name="ck_public_evaluation_job_attempts_nonnegative"),
+            )
+            metadata.create_all(connection)
+            connection.exec_driver_sql("CREATE INDEX ix_public_evaluation_owner_score ON public_opportunity_evaluations(owner_user_id, score)")
+            connection.exec_driver_sql("CREATE INDEX ix_public_evaluation_owner_eligibility ON public_opportunity_evaluations(owner_user_id, eligibility_status)")
+            connection.exec_driver_sql("CREATE INDEX ix_public_evaluation_job_ready ON public_opportunity_evaluation_jobs(status, available_at, lease_until)")
+            connection.exec_driver_sql("CREATE INDEX ix_public_evaluation_job_owner ON public_opportunity_evaluation_jobs(owner_user_id, status)")
+            connection.execute(public.insert().values(id=10))
+            connection.execute(jobs.insert().values(id=20, owner_user_id="private-owner"))
+            connection.execute(text(
+                "INSERT INTO public_opportunity_evaluations(id,owner_user_id,public_opportunity_id,profile_version,opportunity_version,algorithm_version,score,eligibility_status,recommendation,result,evaluated_at) "
+                "VALUES (1,'public-owner',10,'p','o','a',60,'UNKNOWN','Review','{}',CURRENT_TIMESTAMP)"
+            ))
+            connection.execute(text(
+                "INSERT INTO public_opportunity_evaluation_jobs(id,owner_user_id,public_opportunity_id,profile_version,opportunity_version,algorithm_version,status,attempts,available_at,created_at,updated_at) "
+                "VALUES (1,'public-owner',10,'p','o','a','completed',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
+            ))
+            with Operations.context(MigrationContext.configure(connection)):
+                migration.upgrade()
+            inspector = inspect(connection)
+            for table in ("public_opportunity_evaluations", "public_opportunity_evaluation_jobs"):
+                assert {column["name"] for column in inspector.get_columns(table)} >= {"public_opportunity_id", "job_id"}
+                assert {tuple(item["constrained_columns"]) for item in inspector.get_foreign_keys(table)} == {
+                    ("public_opportunity_id",), ("job_id", "owner_user_id"),
+                }
+            assert "ck_opportunity_evaluation_one_target" in {item["name"] for item in inspector.get_check_constraints("public_opportunity_evaluations")}
+            with Operations.context(MigrationContext.configure(connection)):
+                migration.downgrade()
+            assert connection.execute(text("SELECT count(*) FROM public_opportunity_evaluations")).scalar_one() == 1
+            assert connection.execute(text("SELECT count(*) FROM public_opportunity_evaluation_jobs")).scalar_one() == 1
+            assert "job_id" not in {column["name"] for column in inspect(connection).get_columns("public_opportunity_evaluations")}
     engine.dispose()
 
 

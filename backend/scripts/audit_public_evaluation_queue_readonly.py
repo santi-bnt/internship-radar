@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session, load_only
 from app.core.service_identity import is_automation_service_user
 from app.db.url import normalize_database_url
 from app.models import (
+    Job,
     PublicOpportunity,
     PublicOpportunityEvaluation,
     PublicOpportunityEvaluationJob,
@@ -29,9 +30,10 @@ from app.services.public_opportunity_evaluations import (
     _aware,
     profile_ready_for_evaluation,
     profile_version,
+    private_opportunity_version,
 )
 
-EXPECTED_REVISION = "20261227_44"
+EXPECTED_REVISION = "20261228_45"
 OWNER_BATCH_LIMIT = 500
 
 
@@ -111,9 +113,42 @@ def audit_connection(connection, *, now: datetime | None = None) -> dict[str, ob
         opportunity_versions = {row_id: payload_hash for row_id, payload_hash in opportunities}
         opportunity_count = len(opportunity_versions)
 
+        private_rows = db.execute(select(Job).options(load_only(
+            Job.id, Job.owner_user_id,
+            Job.title, Job.company, Job.country, Job.location, Job.remote_type, Job.remote_regions,
+            Job.duration, Job.description, Job.requirements, Job.preferred_qualifications,
+            Job.opportunity_type, Job.employment_type, Job.official_status, Job.verification_status,
+            Job.verification_method, Job.verified_from_source, Job.source_url, Job.official_apply_url,
+            Job.apply_url, Job.canonical_official_url, Job.last_verified_at, Job.posted_at,
+            Job.official_posted_at, Job.source_posted_at, Job.first_seen_at, Job.expires_at,
+            Job.recycled_posting, Job.is_active, Job.is_target_company, Job.company_priority_bonus,
+            Job.remote_scope, Job.remote_countries_allowed, Job.can_work_from_mexico,
+            Job.remote_from_mexico_allowed, Job.relocation_required, Job.job_requires_work_in_us,
+        ))).all()
+        from types import SimpleNamespace
+
+        private_versions = {
+            row.id: private_opportunity_version(SimpleNamespace(**{
+                name: getattr(row, name) for name in (
+                    "title", "company", "country", "location", "remote_type", "remote_regions",
+                    "duration", "description", "requirements", "preferred_qualifications",
+                    "opportunity_type", "employment_type", "official_status", "verification_status",
+                    "verification_method", "verified_from_source", "source_url", "official_apply_url",
+                    "apply_url", "canonical_official_url", "last_verified_at", "posted_at",
+                    "official_posted_at", "source_posted_at", "first_seen_at", "expires_at",
+                    "recycled_posting", "is_active", "is_target_company", "company_priority_bonus",
+                    "remote_scope", "remote_countries_allowed", "can_work_from_mexico",
+                    "remote_from_mexico_allowed", "relocation_required", "job_requires_work_in_us",
+                )
+            }))
+            for row in private_rows
+        }
+        private_owners = {row.id: row.owner_user_id for row in private_rows}
+
         evaluation_rows = db.execute(select(
             PublicOpportunityEvaluation.owner_user_id,
             PublicOpportunityEvaluation.public_opportunity_id,
+            PublicOpportunityEvaluation.job_id,
             PublicOpportunityEvaluation.profile_version,
             PublicOpportunityEvaluation.opportunity_version,
             PublicOpportunityEvaluation.algorithm_version,
@@ -122,7 +157,10 @@ def audit_connection(connection, *, now: datetime | None = None) -> dict[str, ob
         evaluation_mismatches: Counter[str] = Counter()
         current_evaluations_by_owner: Counter[str] = Counter()
         current_evaluations = expired_evaluations = stale_evaluations = 0
+        public_current_evaluations = private_current_evaluations = 0
+        private_stale_evaluations = 0
         for row in evaluation_rows:
+            is_private = row.job_id is not None
             mismatches = _version_mismatches(
                 stored_profile=row.profile_version,
                 stored_opportunity=row.opportunity_version,
@@ -130,22 +168,32 @@ def audit_connection(connection, *, now: datetime | None = None) -> dict[str, ob
                 current_profile=owner_versions.get(
                     row.owner_user_id, profile_version(None, None)
                 ),
-                current_opportunity=opportunity_versions.get(row.public_opportunity_id),
+                current_opportunity=(private_versions if is_private else opportunity_versions).get(
+                    row.job_id if is_private else row.public_opportunity_id
+                ),
             )
+            if is_private and private_owners.get(row.job_id) != row.owner_user_id:
+                mismatches.add("opportunity")
             _record_mismatches(evaluation_mismatches, mismatches)
             if mismatches:
                 stale_evaluations += 1
+                private_stale_evaluations += int(is_private)
                 continue
             if row.valid_until is not None and _aware(row.valid_until) <= _aware(now):
                 expired_evaluations += 1
                 continue
             current_evaluations += 1
+            if is_private:
+                private_current_evaluations += 1
+            else:
+                public_current_evaluations += 1
             if row.owner_user_id in evaluable_owners:
                 current_evaluations_by_owner[row.owner_user_id] += 1
 
         job_rows = db.execute(select(
             PublicOpportunityEvaluationJob.owner_user_id,
             PublicOpportunityEvaluationJob.public_opportunity_id,
+            PublicOpportunityEvaluationJob.job_id,
             PublicOpportunityEvaluationJob.profile_version,
             PublicOpportunityEvaluationJob.opportunity_version,
             PublicOpportunityEvaluationJob.algorithm_version,
@@ -158,8 +206,12 @@ def audit_connection(connection, *, now: datetime | None = None) -> dict[str, ob
         job_statuses: Counter[str] = Counter()
         expired_leases = retry_ready = retry_delayed = retries_exhausted = 0
         service_identity_jobs = 0
+        private_jobs = public_jobs = private_stale_jobs = 0
         for row in job_rows:
             job_statuses[row.status] += 1
+            is_private = row.job_id is not None
+            private_jobs += int(is_private)
+            public_jobs += int(not is_private)
             if is_automation_service_user(row.owner_user_id):
                 service_identity_jobs += 1
             mismatches = _version_mismatches(
@@ -169,9 +221,14 @@ def audit_connection(connection, *, now: datetime | None = None) -> dict[str, ob
                 current_profile=owner_versions.get(
                     row.owner_user_id, profile_version(None, None)
                 ),
-                current_opportunity=opportunity_versions.get(row.public_opportunity_id),
+                current_opportunity=(private_versions if is_private else opportunity_versions).get(
+                    row.job_id if is_private else row.public_opportunity_id
+                ),
             )
+            if is_private and private_owners.get(row.job_id) != row.owner_user_id:
+                mismatches.add("opportunity")
             _record_mismatches(job_mismatches, mismatches)
+            private_stale_jobs += int(is_private and bool(mismatches))
             if (
                 row.status == "processing"
                 and row.lease_until is not None
@@ -219,12 +276,18 @@ def audit_connection(connection, *, now: datetime | None = None) -> dict[str, ob
             "evaluations": {
                 "total": len(evaluation_rows),
                 "current": current_evaluations,
+                "public_current": public_current_evaluations,
+                "private_current": private_current_evaluations,
                 "expired_by_valid_until": expired_evaluations,
                 "version_stale": stale_evaluations,
+                "private_version_stale": private_stale_evaluations,
                 "version_discrepancies": dict(sorted(evaluation_mismatches.items())),
             },
             "jobs": {
                 "total": len(job_rows),
+                "public_targets": public_jobs,
+                "private_targets": private_jobs,
+                "private_version_stale": private_stale_jobs,
                 "pending": job_statuses["queued"] + retry_ready + retry_delayed,
                 "queued": job_statuses["queued"],
                 "processing": job_statuses["processing"],

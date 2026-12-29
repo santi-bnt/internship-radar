@@ -7,7 +7,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from sqlalchemy import or_, select, text
 from sqlalchemy.orm import Session, selectinload
 
-from app.models import Application, Job, OpportunityTracking, UserProfile
+from app.models import Application, Job, OpportunityTracking, ResumeProfile, UserProfile
 from app.schemas.opportunities import OpportunityInput
 
 JOB_FIELDS = {"program", "organization", "country", "city", "official_url", "application_url", "description", "research_areas", "lab", "professor", "notes", "deadline"}
@@ -145,7 +145,13 @@ def list_opportunities(db: Session, owner: str) -> list[dict]:
     jobs = db.scalars(select(Job).where(Job.owner_user_id == owner, or_(Job.opportunity_type == "research", Job.status.in_(["saved", "applied"]), Job.id.in_(tracked))).options(selectinload(Job.applications), selectinload(Job.analysis)).order_by(Job.id.desc())).all()
     records = {r.job_id: r for r in db.scalars(select(OpportunityTracking).where(OpportunityTracking.owner_user_id == owner))}
     now = datetime.now(timezone.utc)
-    return [snapshot(db, job, now, records.get(job.id)) for job in jobs]
+    values = [snapshot(db, job, now, records.get(job.id)) for job in jobs]
+    from app.services.shared_opportunities import _align_private_scores_with_catalog
+    from app.services.public_opportunity_evaluations import profile_version
+
+    profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == owner))
+    resume = db.scalar(select(ResumeProfile).where(ResumeProfile.user_id == owner))
+    return _align_private_scores_with_catalog(db, owner, values, profile_version(profile, resume))
 
 
 def save(db: Session, owner: str, value: OpportunityInput, job: Job | None = None, provenance: dict | None = None) -> tuple[Job, bool]:
@@ -189,10 +195,8 @@ def save(db: Session, owner: str, value: OpportunityInput, job: Job | None = Non
     sync_application(db, job, owner, value.status)
     db.flush()
     from app.services.discovery_records import record_discovery
-    from app.jobs.refresh import persist_analysis
-    profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == owner))
-    if profile:
-        persist_analysis(db, job, profile)
+    from app.services.public_opportunity_evaluations import enqueue_owner_evaluations
+    enqueue_owner_evaluations(db, owner, limit=1, include_public=False, private_job_ids={job.id})
     record_discovery(db, job, {"source_name": job.source_name, "source_url": job.source_url, "original_source_url": value.official_url, "external_id": job.external_id})
     return job, created
 

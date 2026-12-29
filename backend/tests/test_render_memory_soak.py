@@ -39,17 +39,17 @@ def test_soak_identities_reach_protected_routes_and_bad_credentials_stay_rejecte
     monkeypatch.setattr(settings, "internal_api_secret", soak.TEST_INTERNAL_SECRET)
     monkeypatch.setattr(settings, "user_identity_signing_secret", soak.TEST_SECRET)
     monkeypatch.setattr(settings, "primary_user_id", soak.OWNER_A)
-    monkeypatch.setattr(settings, "authorized_user_emails", f"{soak.EMAIL_A},{soak.EMAIL_B}")
-    monkeypatch.setattr(settings, "candidate_account_ids", json.dumps({soak.EMAIL_B: soak.OWNER_B}))
+    monkeypatch.setattr(settings, "authorized_user_emails", f"{soak.EMAIL_A},{soak.EMAIL_B},{soak.EMAIL_C}")
+    monkeypatch.setattr(settings, "candidate_account_ids", json.dumps({soak.EMAIL_B: soak.OWNER_B, soak.EMAIL_C: soak.OWNER_C}))
     monkeypatch.setattr(
         identity,
         "INDEPENDENT_CANDIDATE_IDS",
-        {soak.EMAIL_B: soak.OWNER_B},
+        {soak.EMAIL_B: soak.OWNER_B, soak.EMAIL_C: soak.OWNER_C},
     )
 
     init_db()
     with SessionLocal() as db:
-        for owner, email in ((soak.OWNER_A, soak.EMAIL_A), (soak.OWNER_B, soak.EMAIL_B)):
+        for owner, email in soak.BENCHMARK_USERS:
             account = db.scalar(select(AuthorizedAccount).where(
                 AuthorizedAccount.provider == "google",
                 AuthorizedAccount.email == email,
@@ -70,7 +70,8 @@ def test_soak_identities_reach_protected_routes_and_bad_credentials_stay_rejecte
 
     headers_a = soak.identity_headers(soak.EMAIL_A, soak.OWNER_A)
     headers_b = soak.identity_headers(soak.EMAIL_B, soak.OWNER_B)
-    for headers, expected_owner in ((headers_a, soak.OWNER_A), (headers_b, soak.OWNER_B)):
+    headers_c = soak.identity_headers(soak.EMAIL_C, soak.OWNER_C)
+    for headers, expected_owner in ((headers_a, soak.OWNER_A), (headers_b, soak.OWNER_B), (headers_c, soak.OWNER_C)):
         claims = identity.validate_user_identity(headers["x-user-identity"])
         payload = _payload(headers["x-user-identity"])
         assert claims.primary_user_id == expected_owner
@@ -78,7 +79,7 @@ def test_soak_identities_reach_protected_routes_and_bad_credentials_stay_rejecte
         assert headers["x-internal-api-secret"] == soak.TEST_INTERNAL_SECRET
 
     with TestClient(app) as client:
-        for headers in (headers_a, headers_b):
+        for headers in (headers_a, headers_b, headers_c):
             assert client.get("/api/stats", headers=headers).status_code == 200
             assert client.get("/api/opportunities/page", headers=headers).status_code == 200
 
@@ -93,8 +94,8 @@ def test_soak_identities_reach_protected_routes_and_bad_credentials_stay_rejecte
 
     with SessionLocal() as db:
         db.execute(delete(AuthorizedAccount).where(
-            AuthorizedAccount.email.in_((soak.EMAIL_A, soak.EMAIL_B)),
-            AuthorizedAccount.user_id.in_((soak.OWNER_A, soak.OWNER_B)),
+            AuthorizedAccount.email.in_((soak.EMAIL_A, soak.EMAIL_B, soak.EMAIL_C)),
+            AuthorizedAccount.user_id.in_((soak.OWNER_A, soak.OWNER_B, soak.OWNER_C)),
         ))
         db.commit()
 
@@ -441,7 +442,7 @@ def test_smoke_mode_skips_scale_expansion_and_sustained_soak(monkeypatch):
         if path == "/health":
             return Response({"status": "ok"}), 0.01
         if path == "/api/stats":
-            return Response({"opportunity_catalog": {"total_unique": 1412}}), 0.01
+            return Response({"opportunity_catalog": {"total_unique": 1413}}), 0.01
         owner = _payload(headers["x-user-identity"])["sub"]
         score = 67 if owner == soak.OWNER_A else 59
         return Response({"items": [{"id": -1, "fit_score": score}]}), 0.01
@@ -507,14 +508,16 @@ def test_full_benchmark_flow_handles_all_simulated_http_responses(monkeypatch, c
                 return Response({"status": "ok"})
             if route == "/api/stats":
                 return Response({"opportunity_catalog": {
-                    "total_unique": 1412,
+                    "total_unique": 1413,
+                    "private_unique": 1,
+                    "shared_unique": 1412,
                     "by_country": {"Mexico": 44},
                     "guadalajara_zmg": 22,
                     "public_verified_open": 10,
                 }})
             if route == "/api/opportunities/page":
                 if query.get("favorite") == ["true"]:
-                    total = 1 if owner == soak.OWNER_A else 0
+                    total = 2 if owner == soak.OWNER_A else 1
                 elif query.get("program_type") == ["Research Internship"]:
                     total = 157
                 elif query.get("country") == ["Mexico"] and query.get("q") == ["Guadalajara"]:
@@ -530,9 +533,10 @@ def test_full_benchmark_flow_handles_all_simulated_http_responses(monkeypatch, c
                 score = 67 if owner == soak.OWNER_A else 59
                 return Response({"total": total, "items": [{
                     "id": -1, "fit_score": score, "notes": "", "status": "Unknown",
+                    "official_url": "https://example.test/opportunities/1412/0",
                 }] if total else []})
             if route == "/api/applications":
-                return Response([{"id": 1}] if owner == soak.OWNER_A else [])
+                return Response([{"id": 1}, {"id": 2}] if owner == soak.OWNER_A else [])
             if route == "/api/resume-studio/resumes" and method == "POST":
                 return Response({"pdf_url": "/api/generated-resumes/10/pdf"})
             if route == "/api/best-resume/versions" and method == "POST":
@@ -565,15 +569,20 @@ def test_full_benchmark_flow_handles_all_simulated_http_responses(monkeypatch, c
     expected = {
         "Mexico": 44, "United States": 356, "Canada": 291,
         "Guadalajara ZMG": 22, "verified_open": 10, "research": 157,
+        "private_job_ids": {soak.OWNER_A: 10},
     }
     monkeypatch.setattr(soak.httpx, "Client", lambda: simulated_client)
     monkeypatch.setattr(soak, "time", fake_time)
-    monkeypatch.setattr(soak, "seed_database", lambda _size: expected)
+    monkeypatch.setattr(soak, "seed_database", lambda _size: expected | {"private_job_ids": {soak.OWNER_A: 10}})
     monkeypatch.setattr(soak, "start_backend", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(soak, "capture_container_diagnostics", lambda *_args: None)
     monkeypatch.setattr(soak, "record_last_measurement", lambda *_args: None)
     monkeypatch.setattr(soak, "memory_mib", lambda: 120.0)
     monkeypatch.setattr(soak, "container_peak_mib", lambda: 130.0)
+    monkeypatch.setattr(soak, "owner_progress_snapshot", lambda _engine, owners: {
+        owner: {"evaluations": 1413, "private": 1} for owner in owners
+    })
+    monkeypatch.setattr(soak, "update_private_benchmark_job", lambda *_args: None)
     worker_commands = []
 
     def fake_run(command, **_kwargs):
@@ -584,9 +593,13 @@ def test_full_benchmark_flow_handles_all_simulated_http_responses(monkeypatch, c
             }])
         if command[:4] == ["docker", "exec", "--workdir", "/app"]:
             worker_commands.append(command)
-            if len(worker_commands) == 1:
-                return json.dumps({"claimed": 2824, "completed": 2824, "retried": 0, "failed": 0})
-            return json.dumps({"claimed": 0, "completed": 0, "retried": 0, "failed": 0})
+            if "--no-enqueue" in command:
+                return json.dumps({"claimed": 0, "completed": 0, "retried": 0, "failed": 0})
+            if command[-1] == "20000":
+                return json.dumps({"claimed": 4239, "completed": 4239, "retried": 0, "failed": 0})
+            if command[-1] == "500":
+                return json.dumps({"claimed": 1, "completed": 1, "retried": 0, "failed": 0})
+            return json.dumps({"claimed": 1, "completed": 1, "retried": 0, "failed": 0})
         return ""
     monkeypatch.setattr(soak, "run", fake_run)
 
@@ -601,9 +614,9 @@ def test_full_benchmark_flow_handles_all_simulated_http_responses(monkeypatch, c
         report = json.loads(report_path.read_text(encoding="utf-8"))
 
     assert report["status"] == "passed"
-    assert len(worker_commands) == 2
+    assert len(worker_commands) == 4
     assert worker_commands[0][5:8] == ["python", "-m", "scripts.process_public_opportunity_evaluations"]
-    assert report["scale"][0]["persistent_evaluation_batch"]["completed"] == 2824
+    assert report["scale"][0]["persistent_evaluation_batch"]["completed"] == 4239
     assert report["scale"][0]["unchanged_evaluation_batch"]["completed"] == 0
     profile_scores = report["scale"][0]["profile_scores"]
     assert profile_scores["same_opportunity_id"] == -1

@@ -814,6 +814,9 @@ def update_profile(payload: ProfilePayload, user_id: str = Depends(require_priva
     if user_id == settings.effective_primary_user_id:
         values["linkedin_url"] = CANONICAL_LINKEDIN
     profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == user_id))
+    resume = db.scalar(select(ResumeProfile).where(ResumeProfile.user_id == user_id))
+    from app.services.public_opportunity_evaluations import profile_version
+    prior_version = profile_version(profile, resume)
     if not profile:
         profile = UserProfile(owner_user_id=user_id, **values)
         db.add(profile)
@@ -821,10 +824,9 @@ def update_profile(payload: ProfilePayload, user_id: str = Depends(require_priva
         for key, value in values.items():
             setattr(profile, key, value)
     db.flush()
-    from app.jobs.refresh import persist_analysis
-
-    for job in db.scalars(select(Job).where(Job.owner_user_id == user_id).options(joinedload(Job.analysis))):
-        persist_analysis(db, job, profile)
+    if profile_version(profile, resume) != prior_version:
+        from app.services.public_opportunity_evaluations import enqueue_owner_evaluations
+        enqueue_owner_evaluations(db, user_id, limit=500)
     db.commit()
     db.refresh(profile)
     return profile
@@ -857,6 +859,9 @@ def update_resume_profile(
         values["certifications_json"],
     )
     profile = db.scalar(select(ResumeProfile).where(ResumeProfile.user_id == user_id))
+    user_profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == user_id))
+    from app.services.public_opportunity_evaluations import profile_version
+    prior_version = profile_version(user_profile, profile)
     if not profile:
         profile = ResumeProfile(user_id=user_id, **values)
         db.add(profile)
@@ -864,6 +869,9 @@ def update_resume_profile(
         for key, value in values.items():
             setattr(profile, key, value)
     db.flush()
+    if profile_version(user_profile, profile) != prior_version:
+        from app.services.public_opportunity_evaluations import enqueue_owner_evaluations
+        enqueue_owner_evaluations(db, user_id, limit=500)
     application_profile = db.scalar(
         select(ApplicationProfile).where(ApplicationProfile.owner_user_id == user_id)
     )
@@ -893,6 +901,8 @@ def attach_tuki_to_resume_profile(
     if changed:
         profile.projects_json = projects
         flag_modified(profile, "projects_json")
+        from app.services.public_opportunity_evaluations import enqueue_owner_evaluations
+        enqueue_owner_evaluations(db, user_id, limit=500)
         db.commit()
         db.refresh(profile)
     return {
@@ -922,6 +932,8 @@ def attach_cuty_to_resume_profile(
     if changed:
         profile.projects_json = projects
         flag_modified(profile, "projects_json")
+        from app.services.public_opportunity_evaluations import enqueue_owner_evaluations
+        enqueue_owner_evaluations(db, user_id, limit=500)
         db.commit()
         db.refresh(profile)
     return {
@@ -2458,23 +2470,14 @@ def analyze_all_jobs(
     user_id: str = Depends(require_private_api),
     db: Session = Depends(get_db),
 ) -> dict[str, int]:
-    from app.jobs.refresh import persist_analysis
-
     expire_past_deadline_jobs(db)
     profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == user_id))
     if not profile:
         raise HTTPException(status_code=404, detail="Profile not found")
-    jobs = list(
-        db.scalars(
-            select(Job)
-            .where(Job.owner_user_id == user_id, Job.status.in_(ACTIVE_JOB_STATUSES))
-            .options(joinedload(Job.analysis))
-        )
-    )
-    for job in jobs:
-        persist_analysis(db, job, profile)
+    from app.services.public_opportunity_evaluations import enqueue_owner_evaluations
+    queued = enqueue_owner_evaluations(db, user_id, limit=500)
     db.commit()
-    return {"analyzed": len(jobs)}
+    return {"queued": queued["queued"], "stale": queued["stale"]}
 
 
 @app.post("/api/jobs/import-url", response_model=JobURLImportResponse)
@@ -2498,6 +2501,9 @@ async def import_job_by_url(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except (JobFetchError, JobExtractionError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    from app.services.public_opportunity_evaluations import enqueue_owner_evaluations
+    enqueue_owner_evaluations(db, user_id, limit=1, include_public=False, private_job_ids={result.job.id})
+    db.commit()
     return JobURLImportResponse(
         job_id=result.job.id, created=result.created,
         existing_job_reused=not result.created, verified=result.verified,
@@ -2689,6 +2695,8 @@ def create_manual_job(
     profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == user_id))
     if profile:
         persist_analysis(db, job, profile)
+    from app.services.public_opportunity_evaluations import enqueue_owner_evaluations
+    enqueue_owner_evaluations(db, user_id, limit=1, include_public=False, private_job_ids={job.id})
     if payload.force_apply_now:
         if not can_force_apply_now(job):
             raise HTTPException(status_code=409, detail="This job has no usable application URL and cannot be force-applied.")
@@ -2964,17 +2972,23 @@ def generated_resume_tex(
 
 
 @app.post("/api/jobs/{job_id}/analyze", response_model=JobRead)
-def analyze_one_job(job_id: int, user_id: str = Depends(require_private_api), db: Session = Depends(get_db)) -> Job:
-    from app.jobs.refresh import persist_analysis
-
+def analyze_one_job(job_id: int, user_id: str = Depends(require_private_api), db: Session = Depends(get_db)) -> JobRead:
     job = db.scalar(select(Job).where(Job.id == job_id, Job.owner_user_id == user_id).options(joinedload(Job.analysis)))
     profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == user_id))
     if not job or not profile:
         raise HTTPException(status_code=404, detail="Job or profile not found")
-    persist_analysis(db, job, profile)
+    from app.services.public_opportunity_evaluations import enqueue_owner_evaluations
+    enqueue_owner_evaluations(db, user_id, limit=1, include_public=False, private_job_ids={job.id})
     db.commit()
     db.refresh(job)
-    return job
+    from app.services.shared_opportunities import current_profile_evaluations_for_jobs
+
+    current_evaluation = current_profile_evaluations_for_jobs(db, user_id, [job]).get(job.id)
+    return JobRead.model_validate(job).model_copy(update={
+        "current_profile_evaluation": CurrentProfileEvaluationRead.model_validate(current_evaluation["evaluation"]) if current_evaluation else None,
+        "current_publication_status": current_evaluation["publication_status"] if current_evaluation else None,
+        "current_publication_checked_at": current_evaluation["publication_checked_at"] if current_evaluation else None,
+    })
 
 
 @app.post("/api/jobs/{job_id}/force-apply-now", response_model=JobRead)

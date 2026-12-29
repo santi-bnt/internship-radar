@@ -44,7 +44,7 @@ def test_read_only_audit_reports_aggregate_versions_progress_and_write_block():
         Base.metadata.create_all(engine)
         with engine.begin() as connection:
             connection.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)"))
-            connection.execute(text("INSERT INTO alembic_version (version_num) VALUES ('20261227_44')"))
+            connection.execute(text("INSERT INTO alembic_version (version_num) VALUES ('20261228_45')"))
         with Session(engine) as db:
             profiles = [
                 UserProfile(
@@ -145,7 +145,7 @@ def test_read_only_audit_reports_aggregate_versions_progress_and_write_block():
             finally:
                 transaction.rollback()
 
-        assert report["revision"] == "20261227_44"
+        assert report["revision"] == "20261228_45"
         assert report["transaction_read_only"] is True
         assert report["users_with_evaluable_profiles"] == 2
         assert report["public_opportunities"] == 3

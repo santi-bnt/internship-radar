@@ -27,6 +27,22 @@ def owned(db, owner, job_id):
     return job
 
 
+def owned_snapshot(db, owner: str, job: Job) -> dict:
+    value = dashboard.snapshot(db, job)
+    projected = shared_opportunities.current_profile_evaluations_for_jobs(db, owner, [job]).get(job.id)
+    if projected is not None:
+        evaluation = projected["evaluation"]
+        value.update(
+            fit_score=projected["fit_score"],
+            fit_reasons=projected["fit_reasons"],
+            profile_evaluation=evaluation,
+            compatibility_level=("Unknown" if projected["fit_score"] is None else "Strong" if projected["fit_score"] >= 75 else "Partial" if projected["fit_score"] >= 50 else "Low"),
+            current_publication_status=projected["publication_status"],
+            current_publication_checked_at=projected["publication_checked_at"],
+        )
+    return value
+
+
 @router.post("/bootstrap")
 def initial_collection(owner: Owner, db: Database):
     return bootstrap(db, owner)
@@ -52,7 +68,7 @@ def create_opportunity(value: OpportunityInput, owner: Owner, db: Database):
         return {"created": False, "opportunity": saved}
     job, created = dashboard.save(db, owner, value)
     db.commit()
-    return {"created": created, "opportunity": dashboard.snapshot(db, job)}
+    return {"created": created, "opportunity": owned_snapshot(db, owner, job)}
 
 
 @router.get("/page")
@@ -137,7 +153,7 @@ def opportunity(job_id: int, owner: Owner, db: Database):
         result = shared_opportunities.project_for_owner(db, owner, *shared)
         db.commit()
         return result
-    return dashboard.snapshot(db, owned(db, owner, job_id))
+    return owned_snapshot(db, owner, owned(db, owner, job_id))
 
 
 @router.post("/{job_id}/materialize")
@@ -164,7 +180,7 @@ def edit_opportunity(job_id: int, value: OpportunityInput, owner: Owner, db: Dat
     if job.id != job_id:
         raise HTTPException(409, "Another saved opportunity already has this URL or program/university identity")
     db.commit()
-    return dashboard.snapshot(db, job)
+    return owned_snapshot(db, owner, job)
 
 
 class Favorite(BaseModel):
@@ -192,7 +208,7 @@ def favorite(job_id: int, value: Favorite, owner: Owner, db: Database):
     job = owned(db, owner, job_id)
     update_metadata(db, job, {"favorite": value.favorite})
     db.commit()
-    return dashboard.snapshot(db, job)
+    return owned_snapshot(db, owner, job)
 
 
 @router.post("/{job_id}/applied")
@@ -206,4 +222,4 @@ def applied(job_id: int, owner: Owner, db: Database):
     update_metadata(db, job, {"status": "Applied"})
     dashboard.sync_application(db, job, owner, "Applied")
     db.commit()
-    return dashboard.snapshot(db, job)
+    return owned_snapshot(db, owner, job)

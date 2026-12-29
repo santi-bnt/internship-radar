@@ -1,7 +1,7 @@
 """Shared public opportunity catalog, separate from candidate-owned records."""
 from datetime import date, datetime, timezone
 
-from sqlalchemy import CheckConstraint, Date, DateTime, Float, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint
+from sqlalchemy import CheckConstraint, Date, DateTime, Float, ForeignKey, ForeignKeyConstraint, Index, Integer, JSON, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.session import Base
@@ -62,15 +62,25 @@ class PublicOpportunityEvaluation(Base):
     __tablename__ = "public_opportunity_evaluations"
     __table_args__ = (
         UniqueConstraint("owner_user_id", "public_opportunity_id", name="uq_public_evaluation_owner_opportunity"),
+        UniqueConstraint("owner_user_id", "job_id", name="uq_private_evaluation_owner_job"),
+        ForeignKeyConstraint(["job_id", "owner_user_id"], ["jobs.id", "jobs.owner_user_id"], ondelete="CASCADE"),
+        CheckConstraint(
+            "(public_opportunity_id IS NOT NULL AND job_id IS NULL) OR "
+            "(public_opportunity_id IS NULL AND job_id IS NOT NULL)",
+            name="ck_opportunity_evaluation_one_target",
+        ),
+        CheckConstraint("score >= 0 AND score <= 100", name="ck_opportunity_evaluation_score_range"),
         Index("ix_public_evaluation_owner_score", "owner_user_id", "score"),
         Index("ix_public_evaluation_owner_eligibility", "owner_user_id", "eligibility_status"),
+        Index("ix_private_evaluation_owner_score", "owner_user_id", "job_id", "score"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     owner_user_id: Mapped[str] = mapped_column(String(160), nullable=False)
-    public_opportunity_id: Mapped[int] = mapped_column(
-        ForeignKey("public_opportunities.id", ondelete="CASCADE"), nullable=False
+    public_opportunity_id: Mapped[int | None] = mapped_column(
+        ForeignKey("public_opportunities.id", ondelete="CASCADE"), nullable=True
     )
+    job_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     profile_version: Mapped[str] = mapped_column(String(64), nullable=False)
     opportunity_version: Mapped[str] = mapped_column(String(64), nullable=False)
     algorithm_version: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -87,6 +97,13 @@ class PublicOpportunityEvaluationJob(Base):
     __tablename__ = "public_opportunity_evaluation_jobs"
     __table_args__ = (
         UniqueConstraint("owner_user_id", "public_opportunity_id", name="uq_public_evaluation_job_owner_opportunity"),
+        UniqueConstraint("owner_user_id", "job_id", name="uq_private_evaluation_job_owner_job"),
+        ForeignKeyConstraint(["job_id", "owner_user_id"], ["jobs.id", "jobs.owner_user_id"], ondelete="CASCADE"),
+        CheckConstraint(
+            "(public_opportunity_id IS NOT NULL AND job_id IS NULL) OR "
+            "(public_opportunity_id IS NULL AND job_id IS NOT NULL)",
+            name="ck_opportunity_evaluation_job_one_target",
+        ),
         CheckConstraint("status IN ('queued', 'processing', 'completed', 'failed')", name="ck_public_evaluation_job_status"),
         CheckConstraint("attempts >= 0", name="ck_public_evaluation_job_attempts_nonnegative"),
         Index("ix_public_evaluation_job_ready", "status", "available_at", "lease_until"),
@@ -95,9 +112,10 @@ class PublicOpportunityEvaluationJob(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     owner_user_id: Mapped[str] = mapped_column(String(160), nullable=False)
-    public_opportunity_id: Mapped[int] = mapped_column(
-        ForeignKey("public_opportunities.id", ondelete="CASCADE"), nullable=False
+    public_opportunity_id: Mapped[int | None] = mapped_column(
+        ForeignKey("public_opportunities.id", ondelete="CASCADE"), nullable=True
     )
+    job_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     profile_version: Mapped[str] = mapped_column(String(64), nullable=False)
     opportunity_version: Mapped[str] = mapped_column(String(64), nullable=False)
     algorithm_version: Mapped[str] = mapped_column(String(64), nullable=False)

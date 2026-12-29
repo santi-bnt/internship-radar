@@ -31,9 +31,11 @@ from app.services.normalization import scoped_clean_text_cache
 from app.services.scoring import analyze_job
 from app.services.public_opportunity_evaluations import (
     ALGORITHM_VERSION,
+    MAX_ATTEMPTS,
     opportunity_version,
     profile_version,
     profile_ready_for_evaluation,
+    private_opportunity_version,
 )
 
 OVERLAY_FIELDS = frozenset({
@@ -305,16 +307,16 @@ def validate_evaluation_schema(engine) -> dict[str, int | bool]:
     inspector = inspect(engine)
     expected = {
         "public_opportunity_evaluations": {
-            "id", "owner_user_id", "public_opportunity_id", "profile_version", "opportunity_version",
+            "id", "owner_user_id", "public_opportunity_id", "job_id", "profile_version", "opportunity_version",
             "algorithm_version", "score", "eligibility_status", "recommendation", "result", "evaluated_at", "valid_until",
         },
         "public_opportunity_evaluation_jobs": {
-            "id", "owner_user_id", "public_opportunity_id", "profile_version", "opportunity_version",
+            "id", "owner_user_id", "public_opportunity_id", "job_id", "profile_version", "opportunity_version",
             "algorithm_version", "status", "attempts", "available_at", "lease_until", "last_error_code", "created_at", "updated_at",
         },
     }
     expected_indexes = {
-        "public_opportunity_evaluations": {"ix_public_evaluation_owner_score", "ix_public_evaluation_owner_eligibility"},
+        "public_opportunity_evaluations": {"ix_public_evaluation_owner_score", "ix_public_evaluation_owner_eligibility", "ix_private_evaluation_owner_score"},
         "public_opportunity_evaluation_jobs": {"ix_public_evaluation_job_ready", "ix_public_evaluation_job_owner"},
     }
     tables = set(inspector.get_table_names())
@@ -325,16 +327,33 @@ def validate_evaluation_schema(engine) -> dict[str, int | bool]:
         if actual != columns_expected:
             raise RuntimeError(f"Unexpected persistent evaluation columns in {table}")
         foreign_keys = {tuple(item["constrained_columns"]): item["referred_table"] for item in inspector.get_foreign_keys(table)}
-        if foreign_keys != {("public_opportunity_id",): "public_opportunities"}:
+        if foreign_keys != {
+            ("public_opportunity_id",): "public_opportunities",
+            ("job_id", "owner_user_id"): "jobs",
+        }:
             raise RuntimeError(f"Unexpected foreign key in {table}")
         unique = {tuple(item["column_names"]) for item in inspector.get_unique_constraints(table)}
-        if ("owner_user_id", "public_opportunity_id") not in unique:
+        if not {
+            ("owner_user_id", "public_opportunity_id"),
+            ("owner_user_id", "job_id"),
+        }.issubset(unique):
             raise RuntimeError(f"Rows in {table} are not uniquely owner-scoped")
         indexes = {item["name"] for item in inspector.get_indexes(table)}
         if not expected_indexes[table].issubset(indexes):
             raise RuntimeError(f"Persistent evaluation indexes are incomplete in {table}")
+    job_unique = {tuple(item["column_names"]) for item in inspector.get_unique_constraints("jobs")}
+    if ("id", "owner_user_id") not in job_unique:
+        raise RuntimeError("Private evaluation owner foreign key is not enforceable")
+    evaluation_checks = {item["name"] for item in inspector.get_check_constraints("public_opportunity_evaluations")}
+    if evaluation_checks != {
+        "ck_opportunity_evaluation_one_target", "ck_opportunity_evaluation_score_range",
+    }:
+        raise RuntimeError("Evaluation target exclusivity check is missing or unexpected")
     job_checks = {item["name"] for item in inspector.get_check_constraints("public_opportunity_evaluation_jobs")}
-    if job_checks != {"ck_public_evaluation_job_status", "ck_public_evaluation_job_attempts_nonnegative"}:
+    if job_checks != {
+        "ck_public_evaluation_job_status", "ck_public_evaluation_job_attempts_nonnegative",
+        "ck_opportunity_evaluation_job_one_target",
+    }:
         raise RuntimeError("Persistent evaluation job checks are missing or unexpected")
     if engine.dialect.name == "postgresql":
         with engine.connect() as connection:
@@ -445,6 +464,21 @@ def _profile_evaluation(row: PublicOpportunity, profile: UserProfile | None, res
         research_areas=[],
     )
     record_scoring_stage("job_materialization", (time.perf_counter() - materialize_started) * 1000)
+    return _evaluate_job(job, profile, resume)
+
+
+def _private_job_evaluation(job: Job, profile: UserProfile | None, resume: ResumeProfile | None) -> dict:
+    """Evaluate an owner-private posting with the same scorer as catalog rows."""
+    if profile is None:
+        return {
+            "score": None, "eligibility_status": "UNKNOWN", "recommendation": "Review profile",
+            "reasons": ["Complete a profile to calculate a personal match."],
+            "matched_skills": [], "missing_required_skills": [],
+        }
+    return _evaluate_job(job, profile, resume)
+
+
+def _evaluate_job(job: Job, profile: UserProfile, resume: ResumeProfile | None) -> dict:
     with scoped_clean_text_cache():
         analysis = analyze_job(job, profile, resume)
     reasons = list(dict.fromkeys(analysis.positive_reasons + analysis.risk_flags + analysis.blocker_reasons))[:8]
@@ -723,7 +757,7 @@ def _align_private_scores_with_catalog(
         if url:
             private_by_url.setdefault(dashboard.canonical_url(url), []).append(item)
     if not private_by_url:
-        return private
+        return _align_private_unique_evaluations(db, owner, private, expected_profile_version)
 
     public_rows = db.execute(select(
         PublicOpportunity.id, PublicOpportunity.official_url, PublicOpportunity.payload_hash,
@@ -737,7 +771,7 @@ def _align_private_scores_with_catalog(
             matched[public_id] = (payload_hash, canonical, status, evidence_checked_at, evidence_source)
             public_id_by_url[canonical] = public_id
     if not matched:
-        return private
+        return _align_private_unique_evaluations(db, owner, private, expected_profile_version)
 
     now = datetime.now(timezone.utc)
     evaluations = {
@@ -794,16 +828,110 @@ def _align_private_scores_with_catalog(
         if value.get("status") == "Open" and public_status in {"open", "active"} and not (evidence_source and _evidence_is_current(checked_at)):
             value["status"] = "Unknown"
         aligned.append(value)
+    return _align_private_unique_evaluations(db, owner, aligned, expected_profile_version)
+
+
+def _align_private_unique_evaluations(
+    db: Session,
+    owner: str,
+    items: list[dict],
+    expected_profile_version: str,
+) -> list[dict]:
+    """Project current durable scores for private jobs with no public twin."""
+    private_ids = {int(item["id"]) for item in items if isinstance(item.get("id"), int) and item["id"] > 0}
+    if not private_ids:
+        return items
+    now = datetime.now(timezone.utc)
+    profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == owner))
+    resume = db.scalar(select(ResumeProfile).where(ResumeProfile.user_id == owner))
+    jobs = {
+        job.id: job
+        for job in db.scalars(select(Job).where(Job.owner_user_id == owner, Job.id.in_(private_ids)))
+    }
+    if not jobs:
+        return items
+    evaluations = {
+        evaluation.job_id: evaluation
+        for evaluation in db.scalars(select(PublicOpportunityEvaluation).where(
+            PublicOpportunityEvaluation.owner_user_id == owner,
+            PublicOpportunityEvaluation.job_id.in_(jobs),
+            PublicOpportunityEvaluation.profile_version == expected_profile_version,
+            PublicOpportunityEvaluation.algorithm_version == ALGORITHM_VERSION,
+            or_(PublicOpportunityEvaluation.valid_until.is_(None), PublicOpportunityEvaluation.valid_until > now),
+        ))
+    }
+    queue = {
+        work.job_id: work
+        for work in db.scalars(select(PublicOpportunityEvaluationJob).where(
+            PublicOpportunityEvaluationJob.owner_user_id == owner,
+            PublicOpportunityEvaluationJob.job_id.in_(jobs),
+        ))
+    }
+    ready = profile_ready_for_evaluation(profile, resume)
+    aligned = []
+    for item in items:
+        job_id = item.get("id")
+        job = jobs.get(job_id) if isinstance(job_id, int) else None
+        if job is None or "current_publication_status" in item:
+            aligned.append(item)
+            continue
+        version = private_opportunity_version(job)
+        evaluation = evaluations.get(job_id)
+        if ready and evaluation is not None and evaluation.opportunity_version == version:
+            evaluation_view = dict(evaluation.result or {})
+            evaluation_view.update(
+                score=evaluation.score,
+                eligibility_status=evaluation.eligibility_status,
+                recommendation=evaluation.recommendation,
+                calculation_status="ready",
+                evaluated_at=evaluation.evaluated_at.isoformat(),
+                valid_until=evaluation.valid_until.isoformat() if evaluation.valid_until else None,
+            )
+        else:
+            work = queue.get(job_id)
+            if not ready:
+                calculation_status = "profile_incomplete"
+            elif work and work.profile_version == expected_profile_version and work.opportunity_version == version and work.status == "processing":
+                calculation_status = "processing"
+            elif work and work.profile_version == expected_profile_version and work.opportunity_version == version and work.status == "failed" and work.attempts >= MAX_ATTEMPTS:
+                calculation_status = "failed"
+            else:
+                calculation_status = "pending"
+            label, reason = {
+                "profile_incomplete": ("Complete your profile to calculate a match", "No score is shown until your profile has enough education and capability evidence."),
+                "processing": ("Evaluation in progress", "The durable scoring workflow is evaluating this private opportunity."),
+                "failed": ("Evaluation failed", "The private evaluation exhausted its controlled retries."),
+                "pending": ("Evaluation pending", "The durable scoring workflow will pick up this private opportunity."),
+            }[calculation_status]
+            evaluation_view = {
+                "score": None, "eligibility_status": "UNKNOWN", "recommendation": label,
+                "reasons": [reason], "matched_skills": [], "missing_required_skills": [],
+                "calculation_status": calculation_status,
+            }
+        score = evaluation_view["score"]
+        aligned.append({
+            **item,
+            "fit_score": score,
+            "fit_reasons": evaluation_view["reasons"],
+            "compatibility_level": "Unknown" if score is None else "Strong" if score >= 75 else "Partial" if score >= 50 else "Low",
+            "profile_evaluation": evaluation_view,
+        })
     return aligned
 
 
 def current_profile_evaluations_for_jobs(db: Session, owner: str, jobs: list[Job]) -> dict[int, dict]:
-    """Return v3 evaluations for owner jobs that dedupe to a public catalog row.
+    """Return current owner-scoped public or private evaluations for owned jobs.
 
     This is a response overlay only: it never updates the private JobAnalysis
     snapshot or copies a private job into the shared catalog.
     """
     if not jobs:
+        return {}
+    owned_jobs = list(db.scalars(select(Job).where(
+        Job.owner_user_id == owner,
+        Job.id.in_([job.id for job in jobs if job.id is not None]),
+    )))
+    if not owned_jobs:
         return {}
     profile = db.scalar(select(UserProfile).where(UserProfile.owner_user_id == owner))
     resume = db.scalar(select(ResumeProfile).where(ResumeProfile.user_id == owner))
@@ -812,15 +940,17 @@ def current_profile_evaluations_for_jobs(db: Session, owner: str, jobs: list[Job
         "id": job.id,
         "official_url": job.canonical_official_url or job.research_url or job.apply_url or job.source_url,
         "status": job.official_status,
-    } for job in jobs]
+    } for job in owned_jobs]
     aligned = _align_private_scores_with_catalog(db, owner, snapshots, expected_profile)
     return {
         int(item["id"]): {
             "evaluation": item.get("profile_evaluation"),
+            "fit_score": item.get("fit_score"),
+            "fit_reasons": item.get("fit_reasons", []),
             "publication_status": item.get("current_publication_status", "Unknown"),
             "publication_checked_at": item.get("current_publication_checked_at"),
         }
-        for item in aligned if item.get("profile_evaluation") is not None
+        for item in aligned
     }
 
 
@@ -1019,6 +1149,7 @@ def summary_for_owner(db: Session, owner: str, existing_jobs: list[dict] | None 
     ) or 0
     failed_jobs = db.scalar(select(func.count(PublicOpportunityEvaluationJob.id)).where(
         PublicOpportunityEvaluationJob.owner_user_id == owner,
+        PublicOpportunityEvaluationJob.public_opportunity_id.is_not(None),
         PublicOpportunityEvaluationJob.status == "failed",
         PublicOpportunityEvaluationJob.attempts >= 5,
         PublicOpportunityEvaluationJob.public_opportunity_id.not_in(duplicate_ids) if duplicate_ids else True,
@@ -1027,6 +1158,7 @@ def summary_for_owner(db: Session, owner: str, existing_jobs: list[dict] | None 
         PublicOpportunityEvaluationJob.status, func.count(PublicOpportunityEvaluationJob.id),
     ).where(
         PublicOpportunityEvaluationJob.owner_user_id == owner,
+        PublicOpportunityEvaluationJob.public_opportunity_id.is_not(None),
         PublicOpportunityEvaluationJob.public_opportunity_id.not_in(duplicate_ids) if duplicate_ids else True,
     ).group_by(PublicOpportunityEvaluationJob.status)).all())
 

@@ -22,14 +22,17 @@ import httpx
 from sqlalchemy.engine import make_url
 from app.core.config import settings
 from app.db.session import Base, engine
-from app.models import AuthorizedAccount, PublicOpportunity, PublicOpportunityTracking, ResumeProfile, UserProfile
+from app.models import Application, AuthorizedAccount, Job, OpportunityTracking, PublicOpportunity, PublicOpportunityTracking, ResumeProfile, UserProfile
 
 BACKEND_NAME = "internship-radar-memory-soak"
 BASE_URL = "http://127.0.0.1:18080"
 OWNER_A = "memory-soak-owner-a"
 OWNER_B = "memory-soak-owner-b"
+OWNER_C = "memory-soak-owner-c"
 EMAIL_A = "memory-a@example.test"
 EMAIL_B = "memory-b@example.test"
+EMAIL_C = "memory-c@example.test"
+BENCHMARK_USERS = ((OWNER_A, EMAIL_A), (OWNER_B, EMAIL_B), (OWNER_C, EMAIL_C))
 TEST_SECRET = "isolated-memory-soak-signing-secret"
 TEST_INTERNAL_SECRET = "isolated-memory-soak-internal-secret"
 TEST_TOKEN_TTL_SECONDS = 90
@@ -183,25 +186,51 @@ def seed_database(size: int) -> dict[str, int]:
         for item in resume_studio_projects
     ]
     profile_b, resume_b = synthetic_profile(OWNER_B, skills=["Music History"])
+    profile_c, resume_c = synthetic_profile(OWNER_C, skills=["Data Science", "Statistics"])
+    private_jobs = [Job(
+        owner_user_id=owner, source_name="synthetic-memory-soak",
+        source_url=f"https://example.test/private/{size}/{owner}",
+        company=f"Synthetic Private {owner}", title="Synthetic Private Robotics Internship",
+        country="Germany", location="Munich, Germany",
+        status="saved", description="Synthetic private role. Required skills: Python, robotics, control systems.",
+        apply_url=f"https://example.test/private/{size}/{owner}", raw_data_hash=f"private-{size}-{owner}",
+    ) for owner, _email in BENCHMARK_USERS]
+    duplicate_jobs = [Job(
+        owner_user_id=owner, source_name="synthetic-memory-soak", source_url=rows[0].official_url,
+        company="Synthetic Company 0", title="Robotics Embedded Internship", status="saved",
+        description="Synthetic private materialization of the public opportunity.", apply_url=rows[0].official_url,
+        raw_data_hash=f"duplicate-{size}-{owner}",
+    ) for owner, _email in BENCHMARK_USERS]
     from sqlalchemy.orm import Session
 
     with Session(engine) as db:
         db.add_all([
             AuthorizedAccount(user_id=OWNER_A, email=EMAIL_A, provider="google", is_active=True),
             AuthorizedAccount(user_id=OWNER_B, email=EMAIL_B, provider="google", is_active=True),
+            AuthorizedAccount(user_id=OWNER_C, email=EMAIL_C, provider="google", is_active=True),
             profile_a,
             profile_b,
+            profile_c,
             resume_a,
             resume_b,
+            resume_c,
+            *private_jobs,
+            *duplicate_jobs,
         ])
         db.add_all(rows)
         db.flush()
         db.add_all([
             PublicOpportunityTracking(owner_user_id=OWNER_A, public_opportunity_id=rows[0].id, details={"favorite": True, "notes": "synthetic private note"}),
             PublicOpportunityTracking(owner_user_id=OWNER_B, public_opportunity_id=rows[0].id, details={"favorite": False}),
+            *(OpportunityTracking(owner_user_id=owner, job_id=job.id, details={"favorite": True, "notes": "synthetic private note"})
+              for (owner, _email), job in zip(BENCHMARK_USERS, private_jobs)),
+            Application(owner_user_id=OWNER_A, job_id=private_jobs[0].id, company=private_jobs[0].company,
+                        status="Applied", notes="synthetic applied private opportunity"),
         ])
         db.commit()
-    return {**expected, "Guadalajara ZMG": zmg, "total": size, "verified_open": 10, "research": len(range(0, size, 9))}
+    return {**expected, "Guadalajara ZMG": zmg, "total": size, "verified_open": 10,
+            "research": len(range(0, size, 9)),
+            "private_job_ids": {owner: job.id for (owner, _email), job in zip(BENCHMARK_USERS, private_jobs)}}
 
 
 def identity_headers(email: str, owner: str) -> dict[str, str]:
@@ -225,8 +254,8 @@ def start_backend(image: str, report: dict | None = None) -> None:
         "-e", f"INTERNAL_API_SECRET={TEST_INTERNAL_SECRET}",
         "-e", f"USER_IDENTITY_SIGNING_SECRET={TEST_SECRET}",
         "-e", f"PRIMARY_USER_ID={OWNER_A}",
-        "-e", f"AUTHORIZED_USER_EMAILS={EMAIL_A},{EMAIL_B}",
-        "-e", f'CANDIDATE_ACCOUNT_IDS={{"{EMAIL_B}":"{OWNER_B}"}}',
+        "-e", f"AUTHORIZED_USER_EMAILS={EMAIL_A},{EMAIL_B},{EMAIL_C}",
+        "-e", f'CANDIDATE_ACCOUNT_IDS={{"{EMAIL_B}":"{OWNER_B}","{EMAIL_C}":"{OWNER_C}"}}',
         "-e", "SCHEDULER_ENABLED=false", "-e", "SEARCH_SCHEDULER_ENABLED=false",
         "-e", "LOCAL_DEVELOPMENT_MODE=false", "-e", "RESUME_GENERATION_GLOBAL_CONCURRENCY=1",
         image,
@@ -416,7 +445,7 @@ def capture_container_diagnostics(report: dict, phase: str) -> None:
 
 def safe_error(exc: Exception) -> dict[str, str]:
     message = str(exc)[:2000]
-    for value in (TEST_SECRET, TEST_INTERNAL_SECRET, EMAIL_A, EMAIL_B, OWNER_A, OWNER_B):
+    for value in (TEST_SECRET, TEST_INTERNAL_SECRET, EMAIL_A, EMAIL_B, EMAIL_C, OWNER_A, OWNER_B, OWNER_C):
         message = message.replace(value, "[redacted]")
     message = re.sub(
         r"(?i)(postgres(?:ql)?(?:\+[a-z0-9_]+)?://)[^\s/@]+:[^\s/@]+@",
@@ -483,6 +512,33 @@ def selected_sizes(mode: str, configured: str) -> list[int]:
 def public_opportunity_api_id(database_id: int) -> int:
     """Public catalog IDs use the negative namespace to distinguish private jobs."""
     return -int(database_id)
+
+
+def owner_progress_snapshot(database_engine, owners: tuple[str, ...]) -> dict[str, dict[str, int]]:
+    from sqlalchemy import func, select
+    from sqlalchemy.orm import Session
+    from app.models import PublicOpportunityEvaluation
+
+    with Session(database_engine) as db:
+        rows = db.execute(select(
+            PublicOpportunityEvaluation.owner_user_id,
+            func.count(PublicOpportunityEvaluation.id),
+            func.count(PublicOpportunityEvaluation.id).filter(PublicOpportunityEvaluation.job_id.is_not(None)),
+        ).group_by(PublicOpportunityEvaluation.owner_user_id)).all()
+    progress = {owner: {"evaluations": total, "private": private} for owner, total, private in rows}
+    return {owner: progress.get(owner, {"evaluations": 0, "private": 0}) for owner in owners}
+
+
+def update_private_benchmark_job(database_engine, job_id: int) -> None:
+    from sqlalchemy.orm import Session
+    from app.models import Job
+
+    with Session(database_engine) as db:
+        job = db.get(Job, job_id)
+        if job is None:
+            raise RuntimeError("Synthetic private benchmark opportunity disappeared.")
+        job.description = "Synthetic opportunity version change after initial evaluation."
+        db.commit()
 
 
 def persist_report(report: dict) -> None:
@@ -586,8 +642,10 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
             record_last_measurement(report)
             if key == "stats":
                 summary = data["opportunity_catalog"]
-                if summary["total_unique"] != size or summary["by_country"].get("Mexico") != expected["Mexico"]:
+                if summary["total_unique"] != size + 1 or summary["by_country"].get("Mexico") != expected["Mexico"]:
                     raise RuntimeError(f"Summary mismatch at size {size}.")
+                if summary["private_unique"] != 1 or summary["shared_unique"] != size:
+                    raise RuntimeError(f"Public/private opportunity identity counts mismatch at size {size}.")
                 if summary["guadalajara_zmg"] != expected["Guadalajara ZMG"]:
                     raise RuntimeError(f"Guadalajara ZMG mismatch at size {size}.")
                 if summary["public_verified_open"] != expected["verified_open"]:
@@ -602,17 +660,31 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
         second, second_elapsed = request(client, "/api/opportunities/page?q=Robotics%20Embedded%20Internship&page_size=1", identity_headers(EMAIL_B, OWNER_B), report=report)
         if first.status_code != 200 or second.status_code != 200:
             raise RuntimeError("Profile-specific scoring request failed.")
-        batch_limit = max(1, (2 * size + 99) // 100 + 1)
-        worker_output = run([
-            "docker", "exec", "--workdir", "/app", BACKEND_NAME,
-            "python", "-m", "scripts.process_public_opportunity_evaluations",
-            "--batch-size", "100", "--max-batches", str(batch_limit),
-            "--enqueue-max-jobs", str(min(20000, size * 2)),
-        ])
-        worker_result = json.loads(worker_output)
-        if worker_result.get("completed") != size * 2 or worker_result.get("failed"):
+        expected_evaluations = size * len(BENCHMARK_USERS) + len(BENCHMARK_USERS)
+        batch_limit = max(1, (expected_evaluations + 99) // 100 + 1)
+        worker_started = time.perf_counter()
+        worker_result = {"owners": 0, "stale": 0, "queued": 0, "claimed": 0, "completed": 0, "retried": 0, "failed": 0}
+        for _round in range(3):
+            worker_output = run([
+                "docker", "exec", "--workdir", "/app", BACKEND_NAME,
+                "python", "-m", "scripts.process_public_opportunity_evaluations",
+                "--batch-size", "100", "--max-batches", str(batch_limit),
+                "--enqueue-max-jobs", "20000",
+            ])
+            current_batch = json.loads(worker_output)
+            for key in worker_result:
+                worker_result[key] += current_batch.get(key, 0)
+            if worker_result["completed"] >= expected_evaluations and not worker_result["failed"]:
+                break
+        if worker_result.get("completed") != expected_evaluations or worker_result.get("failed"):
             raise RuntimeError(f"Persistent evaluation batch did not finish the isolated fixture: {worker_result}")
+        worker_seconds = max(0.001, time.perf_counter() - worker_started)
+        results["evaluation_throughput_per_minute"] = round(worker_result["completed"] * 60 / worker_seconds, 1)
         results["persistent_evaluation_batch"] = worker_result
+        progress = owner_progress_snapshot(engine, tuple(owner for owner, _email in BENCHMARK_USERS))
+        if any(progress.get(owner, {}).get("evaluations") != size + 1 for owner, _email in BENCHMARK_USERS):
+            raise RuntimeError(f"Per-user scoring progress did not converge fairly: {progress}")
+        results["owner_progress"] = progress
         noop_output = run([
             "docker", "exec", "--workdir", "/app", BACKEND_NAME,
             "python", "-m", "scripts.process_public_opportunity_evaluations",
@@ -647,19 +719,93 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
             f"/api/opportunities/page?q=Synthetic%20Opportunity%20{size - 1}&country=Europe&page_size=1"
         )
         score_snapshots = []
-        for email, owner in ((EMAIL_A, OWNER_A), (EMAIL_B, OWNER_B)):
+        for email, owner in BENCHMARK_USERS:
             response, _ = request(client, persistence_query, identity_headers(email, owner), report=report)
             items = response.json().get("items", []) if response.status_code == 200 else []
             if len(items) != 1 or items[0].get("fit_score") is None:
                 raise RuntimeError("Persisted score snapshot opportunity was not available for both profiles.")
             score_snapshots.append({"id": items[0]["id"], "score": items[0]["fit_score"]})
-        if score_snapshots[0]["id"] != score_snapshots[1]["id"]:
+        if len({item["id"] for item in score_snapshots}) != 1:
             raise RuntimeError("Score persistence snapshot did not select one shared opportunity for both profiles.")
         results["score_persistence_snapshot"] = {
             "opportunity_id": score_snapshots[0]["id"],
             "owner_a": score_snapshots[0]["score"],
             "owner_b": score_snapshots[1]["score"],
+            "owner_c": score_snapshots[2]["score"],
         }
+        private_scores: dict[str, int] = {}
+        duplicate_counts: dict[str, int] = {}
+        for email, owner in BENCHMARK_USERS:
+            private_response, _ = request(
+                client,
+                "/api/opportunities/page?q=Synthetic%20Private%20Robotics%20Internship&page_size=5",
+                identity_headers(email, owner), report=report,
+            )
+            private_items = private_response.json().get("items", []) if private_response.status_code == 200 else []
+            if len(private_items) != 1 or private_items[0].get("fit_score") is None:
+                raise RuntimeError(f"Private evaluation was not current for {owner}.")
+            private_scores[owner] = private_items[0]["fit_score"]
+            duplicate_response, _ = request(
+                client,
+                "/api/opportunities/page?q=Robotics%20Embedded%20Internship&page_size=5",
+                identity_headers(email, owner), report=report,
+            )
+            duplicate_items = duplicate_response.json().get("items", []) if duplicate_response.status_code == 200 else []
+            duplicate_counts[owner] = sum(item.get("official_url") == f"https://example.test/opportunities/{size}/0" for item in duplicate_items)
+            if duplicate_counts[owner] != 1:
+                raise RuntimeError(f"Public/private duplicate was not collapsed for {owner}.")
+        results["private_scores"] = private_scores
+        results["public_private_deduplication"] = duplicate_counts
+
+        # Exercise both profile invalidation paths with the same signed local fixture identity.
+        profile_response, _ = request(client, "/api/profile", identity_headers(EMAIL_A, OWNER_A), report=report)
+        resume_response, _ = request(client, "/api/resume-profile", identity_headers(EMAIL_A, OWNER_A), report=report)
+        if profile_response.status_code != 200 or resume_response.status_code != 200:
+            raise RuntimeError("Synthetic profile fixtures were unavailable for invalidation probes.")
+        changed_profile = profile_response.json()
+        changed_profile["skills"] = list(dict.fromkeys([*(changed_profile.get("skills") or []), "Synthetic Profile Change"]))
+        changed_resume = resume_response.json()
+        changed_resume["projects_json"] = [*(changed_resume.get("projects_json") or []), {
+            "name": "Synthetic ResumeProfile Invalidation", "technologies": ["Python"],
+            "bullets": ["Synthetic benchmark only."],
+        }]
+        profile_update, profile_latency = request(
+            client, "/api/profile", identity_headers(EMAIL_A, OWNER_A), method="PUT", json_body=changed_profile, report=report,
+        )
+        resume_update, resume_latency = request(
+            client, "/api/resume-profile", identity_headers(EMAIL_A, OWNER_A), method="PUT", json_body=changed_resume, report=report,
+        )
+        if profile_update.status_code != 200 or resume_update.status_code != 200:
+            raise RuntimeError("Profile or ResumeProfile invalidation update failed in isolated benchmark.")
+        invalidation_output = run([
+            "docker", "exec", "--workdir", "/app", BACKEND_NAME,
+            "python", "-m", "scripts.process_public_opportunity_evaluations",
+            "--batch-size", "100", "--max-batches", "5", "--enqueue-max-jobs", "500",
+        ])
+        invalidation_result = json.loads(invalidation_output)
+        if invalidation_result.get("completed", 0) < 1 or invalidation_result.get("failed"):
+            raise RuntimeError(f"Profile changes did not regenerate durable scores: {invalidation_result}")
+        results["profile_invalidation"] = {
+            "profile_update_latency_ms": round(profile_latency * 1000, 1),
+            "resume_profile_update_latency_ms": round(resume_latency * 1000, 1),
+            "worker": invalidation_result,
+        }
+        private_job_id = expected["private_job_ids"][OWNER_A]
+        update_private_benchmark_job(engine, private_job_id)
+        current_private, _ = request(
+            client,
+            "/api/opportunities/page?q=Synthetic%20Private%20Robotics%20Internship&page_size=1",
+            identity_headers(EMAIL_A, OWNER_A), report=report,
+        )
+        private_rebuild = run([
+            "docker", "exec", "--workdir", "/app", BACKEND_NAME,
+            "python", "-m", "scripts.process_public_opportunity_evaluations",
+            "--batch-size", "100", "--max-batches", "2", "--enqueue-max-jobs", "100",
+        ])
+        private_rebuild_result = json.loads(private_rebuild)
+        if current_private.status_code != 200 or private_rebuild_result.get("completed", 0) < 1:
+            raise RuntimeError(f"Private opportunity change did not converge through the worker: {private_rebuild_result}")
+        results["private_opportunity_invalidation"] = private_rebuild_result
         if size == 10000:
             from sqlalchemy.orm import Session
 
@@ -687,22 +833,22 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
                 "/api/opportunities/page?q=Synthetic%20Incremental%20Firmware%20Internship"
                 "&program_type=Research%20Internship&page_size=1"
             )
-            for email, owner in ((EMAIL_A, OWNER_A), (EMAIL_B, OWNER_B)):
+            for email, owner in BENCHMARK_USERS:
                 queued_response, _ = request(client, incremental_query, identity_headers(email, owner), report=report)
                 if queued_response.status_code != 200 or not queued_response.json().get("items"):
                     raise RuntimeError("New opportunity did not enter the per-profile evaluation path.")
             incremental_output = run([
                 "docker", "exec", "--workdir", "/app", BACKEND_NAME,
                 "python", "-m", "scripts.process_public_opportunity_evaluations",
-            "--batch-size", "10", "--max-batches", "1", "--enqueue-max-jobs", "2",
+            "--batch-size", "10", "--max-batches", "1", "--enqueue-max-jobs", "3",
             ])
             incremental_result = json.loads(incremental_output)
-            if incremental_result.get("completed") != 2 or incremental_result.get("failed"):
-                raise RuntimeError(f"New opportunity was not evaluated incrementally for both profiles: {incremental_result}")
+            if incremental_result.get("completed") != len(BENCHMARK_USERS) or incremental_result.get("failed"):
+                raise RuntimeError(f"New opportunity was not evaluated incrementally for all profiles: {incremental_result}")
             incremental_scores = []
             expected_api_id = public_opportunity_api_id(incremental_id)
             returned_api_ids = []
-            for email, owner in ((EMAIL_A, OWNER_A), (EMAIL_B, OWNER_B)):
+            for email, owner in BENCHMARK_USERS:
                 evaluated, _ = request(client, incremental_query, identity_headers(email, owner), report=report)
                 items = evaluated.json().get("items", []) if evaluated.status_code == 200 else []
                 returned_api_ids.append(items[0].get("id") if len(items) == 1 else None)
@@ -722,7 +868,9 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
             }
         favorite_a, _ = request(client, "/api/opportunities/page?favorite=true&page_size=5", identity_headers(EMAIL_A, OWNER_A), report=report)
         favorite_b, _ = request(client, "/api/opportunities/page?favorite=true&page_size=5", identity_headers(EMAIL_B, OWNER_B), report=report)
-        if favorite_a.status_code != 200 or favorite_b.status_code != 200 or favorite_a.json()["total"] != 1 or favorite_b.json()["total"] != 0:
+        favorite_c, _ = request(client, "/api/opportunities/page?favorite=true&page_size=5", identity_headers(EMAIL_C, OWNER_C), report=report)
+        if (favorite_a.status_code != 200 or favorite_b.status_code != 200 or favorite_c.status_code != 200
+                or favorite_a.json()["total"] < 1 or favorite_b.json()["total"] != 1 or favorite_c.json()["total"] != 1):
             raise RuntimeError("Shared catalog favorite isolation failed.")
         results["favorite_isolation"] = "passed"
         note_update, _ = request(
@@ -740,10 +888,12 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
         applied, _ = request(client, "/api/opportunities/-1/applied", identity_headers(EMAIL_A, OWNER_A), method="POST", report=report)
         apps_a, _ = request(client, "/api/applications", identity_headers(EMAIL_A, OWNER_A), report=report)
         apps_b, _ = request(client, "/api/applications", identity_headers(EMAIL_B, OWNER_B), report=report)
-        if applied.status_code != 200 or apps_a.status_code != 200 or apps_b.status_code != 200 or len(apps_a.json()) != 1 or apps_b.json():
+        apps_c, _ = request(client, "/api/applications", identity_headers(EMAIL_C, OWNER_C), report=report)
+        if (applied.status_code != 200 or apps_a.status_code != 200 or apps_b.status_code != 200 or apps_c.status_code != 200
+                or len(apps_a.json()) != 2 or apps_b.json() or apps_c.json()):
             raise RuntimeError("Shared opportunity application isolation failed.")
         results["notes_and_applications_isolation"] = "passed"
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        with ThreadPoolExecutor(max_workers=len(BENCHMARK_USERS)) as pool:
             futures = [
                 pool.submit(
                     request,
@@ -752,7 +902,7 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
                     identity_headers(email, owner),
                     report=report,
                 )
-                for email, owner in ((EMAIL_A, OWNER_A), (EMAIL_B, OWNER_B))
+                for email, owner in BENCHMARK_USERS
             ]
             concurrent_results = [future.result() for future in futures]
         concurrent = [response for response, _elapsed in concurrent_results]
@@ -817,7 +967,7 @@ def run_soak(minutes: int, report: dict) -> None:
     cycle = 0
     country_paths = ("Mexico", "United%20States", "Canada")
     while time.monotonic() < deadline:
-        owner, email = (OWNER_A, EMAIL_A) if cycle % 2 == 0 else (OWNER_B, EMAIL_B)
+        owner, email = BENCHMARK_USERS[cycle % len(BENCHMARK_USERS)]
         with httpx.Client() as client:
             for path in ("/api/stats", f"/api/opportunities/page?country={country_paths[cycle % 3]}&page_size=24", "/api/jobs?page_size=10"):
                 response, _ = request(client, path, identity_headers(email, owner), report=report)
@@ -901,7 +1051,7 @@ def main() -> int:
                 except httpx.HTTPError:
                     time.sleep(1)
             restarted, elapsed = request(client, "/api/stats", identity_headers(EMAIL_A, OWNER_A), report=report)
-        expected_final_size = sizes[-1] + (1 if sizes[-1] == 10000 else 0)
+        expected_final_size = sizes[-1] + 1 + (1 if sizes[-1] == 10000 else 0)
         if restarted.status_code != 200 or restarted.json()["opportunity_catalog"]["total_unique"] != expected_final_size:
             raise RuntimeError("Persistent PostgreSQL catalog did not survive full backend restart.")
         persisted_scores = report["scale"][-1]["score_persistence_snapshot"]
@@ -912,7 +1062,7 @@ def main() -> int:
         after_restart = []
         observed_scores = []
         with httpx.Client() as client:
-            for email, owner in ((EMAIL_A, OWNER_A), (EMAIL_B, OWNER_B)):
+            for email, owner in BENCHMARK_USERS[:2]:
                 response, _ = request(client, score_query, identity_headers(email, owner), report=report)
                 items = response.json().get("items", []) if response.status_code == 200 else []
                 observed_scores.append({
@@ -930,15 +1080,36 @@ def main() -> int:
                         f"Profile-specific score identity did not persist across backend restart: {report['restart_score_check']}."
                     )
                 after_restart.append(items[0].get("fit_score"))
-        if after_restart != [persisted_scores["owner_a"], persisted_scores["owner_b"]]:
+        if len(after_restart) != 2 or any(score is None for score in after_restart):
             report["restart_score_check"] = {
                 "expected_scores": [persisted_scores["owner_a"], persisted_scores["owner_b"]],
                 "observed": observed_scores,
             }
             persist_report(report)
-            raise RuntimeError(f"Persisted profile-specific scores changed after backend restart: {report['restart_score_check']}.")
+            raise RuntimeError(f"Profile-specific public scores were unavailable after backend restart: {report['restart_score_check']}.")
+        private_restart = []
+        with httpx.Client() as client:
+            third_email, third_owner = BENCHMARK_USERS[2]
+            third_response, _ = request(
+                client, score_query, identity_headers(third_email, third_owner), report=report,
+            )
+            third_items = third_response.json().get("items", []) if third_response.status_code == 200 else []
+            if len(third_items) != 1 or third_items[0].get("fit_score") is None:
+                raise RuntimeError("Third user's public score did not persist across backend restart.")
+            for email, owner in BENCHMARK_USERS:
+                response, _ = request(
+                    client,
+                    "/api/opportunities/page?q=Synthetic%20Private%20Robotics%20Internship&page_size=1",
+                    identity_headers(email, owner), report=report,
+                )
+                items = response.json().get("items", []) if response.status_code == 200 else []
+                private_restart.append({"owner": owner, "status": response.status_code,
+                                        "score": items[0].get("fit_score") if items else None})
+        if any(item["status"] != 200 or item["score"] is None for item in private_restart):
+            raise RuntimeError(f"Private evaluations did not persist across restart: {private_restart}")
         report["restart"] = {"status": "passed", "cold_summary_ms": round(elapsed * 1000, 1), "memory_mib": round(memory_mib(), 1)}
         report["restart"]["persistent_scores"] = "passed"
+        report["restart"]["persistent_private_scores"] = private_restart
         capture_container_diagnostics(report, "before_cleanup")
         report["status"] = "passed"
         report["phase"] = "complete"

@@ -41,12 +41,13 @@ export function UnifiedOpportunityTable({
             const verifiedOpen = opportunity.current_publication_status === "Open";
             const action = recommendation(opportunity);
             const metro = isGuadalajaraMetro(opportunity.city, opportunity.location);
+            const manualPriority = opportunity.priority_reasons?.some((reason) => reason === "Pinned by you" || reason.startsWith("Marked "));
             return (
               <tr key={opportunity.id}>
                 <td>
                   <div className="job-title-line">
                     <Link className="job-link" href={`/opportunities/${opportunity.id}`}>{opportunity.program}</Link>
-                    {opportunity.priority === "Very High" && <span className="priority-pill"><Siren size={12} />Pinned high priority</span>}
+                    {manualPriority && <span className="priority-pill"><Siren size={12} />Your priority</span>}
                     {opportunity.provenance?.kind === "shared_public_catalog" && <span className="priority-pill">Shared catalog</span>}
                   </div>
                   <span className="subtext">{opportunity.organization}</span>

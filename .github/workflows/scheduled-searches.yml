@@ -42,7 +42,7 @@ concurrency:
 
 jobs:
   automate:
-    if: (github.event_name == 'schedule' && vars.PUBLIC_AUTOMATION_VALIDATED == 'catalog-44-multiuser-automation-ready' && vars.ENABLE_PUBLIC_AUTOMATION == 'true') || (github.event_name == 'workflow_dispatch' && inputs.confirm_write == 'yes' && contains(fromJSON('["high_priority","general","verification","revalidate_public","catalog_sync"]'), inputs.task))
+    if: (github.event_name == 'schedule' && vars.PUBLIC_AUTOMATION_VALIDATED == 'catalog-45-unified-scoring-ready' && vars.ENABLE_PUBLIC_AUTOMATION == 'true') || (github.event_name == 'workflow_dispatch' && inputs.confirm_write == 'yes' && contains(fromJSON('["high_priority","general","verification","revalidate_public","catalog_sync"]'), inputs.task))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -78,6 +78,8 @@ jobs:
             esac
           fi
           echo "task=$task" >> "$GITHUB_OUTPUT"
+      - name: Require revision 45 before any scheduled or manually confirmed task
+        run: python -c "from app.db.session import engine; from app.db.production_guard import require_production_catalog_database; require_production_catalog_database(engine)"
       - name: Validate schema and idempotently provision reserved discovery identity
         if: steps.selected.outputs.task != 'catalog_sync'
         run: python -m scripts.ensure_automation_identity

@@ -18,7 +18,7 @@ export type Opportunity = {
   required_documents: string[]; deadline: string | null; deadline_at: string | null; deadline_notes: string;
   supporting_urls: string[]; fit_score: number | null; fit_reasons: string[]; created_at: string; updated_at: string;
   employment_type: string; compatibility_level: string; compatibility_notes: string;
-  profile_evaluation?: {score: number | null; eligibility_status: string; recommendation: string; reasons: string[]; matched_skills: string[]; missing_required_skills: string[]};
+  profile_evaluation?: {score: number | null; eligibility_status: string; recommendation: string; reasons: string[]; matched_skills: string[]; missing_required_skills: string[]; calculation_status?: "ready" | "queued" | "processing" | "pending" | "failed" | "profile_incomplete"};
   priority_reasons?: string[];
   application_status?: string | null;
   current_publication_status?: "Open" | "Closed" | "Unknown";
