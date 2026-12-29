@@ -113,7 +113,7 @@ def audit_connection(connection, *, now: datetime | None = None) -> dict[str, ob
         opportunity_versions = {row_id: payload_hash for row_id, payload_hash in opportunities}
         opportunity_count = len(opportunity_versions)
 
-        private_rows = db.execute(select(Job).options(load_only(
+        private_rows = db.scalars(select(Job).options(load_only(
             Job.id, Job.owner_user_id,
             Job.title, Job.company, Job.country, Job.location, Job.remote_type, Job.remote_regions,
             Job.duration, Job.description, Job.requirements, Job.preferred_qualifications,

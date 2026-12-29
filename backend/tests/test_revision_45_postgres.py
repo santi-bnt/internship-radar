@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from app import models  # noqa: F401
 from app.db.session import Base
+from scripts.audit_public_catalog_migration import expected_revision_40_metadata
 from app.models import (
     Application, AuthorizedAccount, Job, JobAnalysis, OpportunityTracking,
     PublicOpportunity, PublicOpportunityEvaluation, PublicOpportunityEvaluationJob,
@@ -44,8 +45,25 @@ def revision_44_postgres():
     try:
         config = Config(str(ROOT / "alembic.ini"))
         config.set_main_option("script_location", str(ROOT / "alembic"))
+        # The historical chain starts from the application's preexisting core
+        # schema; it does not create jobs. Build that baseline, then replay 41–44.
+        revision_40 = expected_revision_40_metadata()
+        jobs = revision_40.tables["jobs"]
+        owner_unique = next(
+            (constraint for constraint in jobs.constraints if constraint.name == "uq_jobs_id_owner_user"),
+            None,
+        )
+        if owner_unique is not None:
+            jobs.constraints.remove(owner_unique)
+        revision_40.create_all(engine)
         with engine.connect() as connection:
             config.attributes["connection"] = connection
+            connection.exec_driver_sql(
+                "CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL PRIMARY KEY)"
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO alembic_version (version_num) VALUES ('20261112_40')"
+            )
             command.upgrade(config, "20261227_44")
         yield engine, config
     finally:
