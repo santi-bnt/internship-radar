@@ -7,6 +7,7 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -56,6 +57,7 @@ MAX_PROFILE_TEXT = 40_000
 VERTICAL_MARGIN_POINTS = 0.58 * 72 * 2
 _MAX_ADVISED_RUNTIME_FILES = 64
 _MAX_ADVISED_RUNTIME_BYTES = 32 * 1024 * 1024
+_MAX_RUNTIME_CACHE_CANDIDATES = 2048
 _PDF_COMPILE_LIMIT = max(1, settings.resume_generation_global_concurrency)
 _PDF_COMPILE_SEMAPHORE = threading.BoundedSemaphore(_PDF_COMPILE_LIMIT)
 _PDF_COMPILE_LOCK = threading.Lock()
@@ -2217,6 +2219,10 @@ def _trim_unused_runtime_memory() -> dict[str, int | bool]:
         pass
 
     runtime_file_paths: set[str] = set()
+    for module in tuple(sys.modules.values()):
+        for raw_path in (getattr(module, "__file__", None), getattr(module, "__cached__", None)):
+            if isinstance(raw_path, str) and not raw_path.endswith(" (deleted)"):
+                runtime_file_paths.add(raw_path)
     try:
         with open(f"/proc/{os.getpid()}/maps", encoding="utf-8", errors="replace") as maps:
             for line_number, line in enumerate(maps):
@@ -2236,7 +2242,16 @@ def _trim_unused_runtime_memory() -> dict[str, int | bool]:
     advised_bytes = 0
     advised_files = 0
     if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
-        for raw_path in sorted(runtime_file_paths)[:_MAX_ADVISED_RUNTIME_FILES]:
+        candidates: list[tuple[int, str]] = []
+        for raw_path in sorted(runtime_file_paths)[:_MAX_RUNTIME_CACHE_CANDIDATES]:
+            try:
+                candidate_stat = os.stat(raw_path)
+            except OSError:
+                continue
+            if stat.S_ISREG(candidate_stat.st_mode) and candidate_stat.st_size > 0:
+                candidates.append((candidate_stat.st_size, raw_path))
+
+        for _, raw_path in sorted(candidates, key=lambda item: (-item[0], item[1]))[:_MAX_ADVISED_RUNTIME_FILES]:
             if advised_bytes >= _MAX_ADVISED_RUNTIME_BYTES:
                 break
             try:

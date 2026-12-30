@@ -29,13 +29,18 @@ def test_runtime_cache_advice_is_limited_to_executable_mappings(tmp_path, monkey
     advised = []
     opened_paths = []
     real_os_open = os.open
+    real_os_stat = os.stat
 
     def open_runtime_path(path, flags, *args, **kwargs):
         opened_paths.append(path)
-        return real_os_open(runtime_paths[path], flags, *args, **kwargs)
+        return real_os_open(runtime_paths.get(path, path), flags, *args, **kwargs)
+
+    def stat_runtime_path(path, *args, **kwargs):
+        return real_os_stat(runtime_paths.get(path, path), *args, **kwargs)
 
     monkeypatch.setattr(builtins, "open", open_maps)
     monkeypatch.setattr(os, "open", open_runtime_path)
+    monkeypatch.setattr(os, "stat", stat_runtime_path)
     monkeypatch.setattr(os, "posix_fadvise", lambda fd, offset, length, advice: advised.append(length), raising=False)
     monkeypatch.setattr(os, "POSIX_FADV_DONTNEED", 4, raising=False)
 
@@ -45,5 +50,5 @@ def test_runtime_cache_advice_is_limited_to_executable_mappings(tmp_path, monkey
     assert result["code_cache_bytes_advised"] <= resume_generation._MAX_ADVISED_RUNTIME_BYTES
     assert sum(advised) == result["code_cache_bytes_advised"]
     assert result["code_cache_bytes_advised"] == resume_generation._MAX_ADVISED_RUNTIME_BYTES
-    assert len(advised) == resume_generation._MAX_ADVISED_RUNTIME_FILES
+    assert len(advised) <= resume_generation._MAX_ADVISED_RUNTIME_FILES
     assert "/runtime/mapped-data.bin" not in opened_paths
