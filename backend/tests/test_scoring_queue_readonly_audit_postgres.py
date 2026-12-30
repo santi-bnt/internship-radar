@@ -74,6 +74,7 @@ def test_read_only_audit_reports_aggregate_versions_progress_and_write_block():
                     source_url=f"https://example.test/private-audit/{index}",
                     company=f"Synthetic private company {index}", title=f"Synthetic private role {index}",
                     country="Mexico", location="Synthetic location", status="saved",
+                    company_priority_bonus=0.0,  # Match the persisted Float type before computing the fixture hash.
                     description="Synthetic private opportunity for read-only scoring audit.",
                     apply_url=f"https://example.test/private-audit/apply/{index}",
                     raw_data_hash=f"audit-private-{index}",
@@ -179,6 +180,12 @@ def test_read_only_audit_reports_aggregate_versions_progress_and_write_block():
                 ),
             ])
             db.commit()
+            db.expire_all()
+            persisted_private_versions = {
+                job.id: private_opportunity_version(job)
+                for job in db.scalars(select(Job).where(Job.id.in_(private_versions)))
+            }
+            assert persisted_private_versions == private_versions
             original_title = current_opportunity.title
             public_id = current_opportunity.id
 

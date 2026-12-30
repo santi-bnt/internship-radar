@@ -1301,6 +1301,11 @@ def test_bounded_owner_enqueue_rotates_across_users_without_starving_late_owners
             official_url="https://example.org/rotation/one", status="unknown", evidence_source="",
             evidence_url="https://example.org/rotation/one", payload_hash="9" * 64,
         ))
+        db.add_all(Job(
+            owner_user_id=owner, source_name="Synthetic", source_url=f"https://example.org/private/{owner}",
+            apply_url=f"https://example.org/private/{owner}/apply", opportunity_type="research",
+            company="Example", title="Research intern", raw_data_hash="synthetic",
+        ) for owner in owners)
         db.commit()
         first_slot = datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc)
         first = enqueue_all_owners(db, max_jobs=2, now=first_slot)
@@ -1443,6 +1448,7 @@ def test_revision_45_migration_extends_evaluations_and_downgrade_preserves_publi
     jobs = Table(
         "jobs", metadata, Column("id", Integer, primary_key=True),
         Column("owner_user_id", String(160), nullable=False),
+        UniqueConstraint("id", "owner_user_id", name="uq_jobs_id_owner_user"),
     )
     public = Table("public_opportunities", metadata, Column("id", Integer, primary_key=True))
     metadata.create_all(engine)
@@ -1501,6 +1507,9 @@ def test_revision_45_migration_extends_evaluations_and_downgrade_preserves_publi
             assert connection.execute(text("SELECT count(*) FROM public_opportunity_evaluations")).scalar_one() == 1
             assert connection.execute(text("SELECT count(*) FROM public_opportunity_evaluation_jobs")).scalar_one() == 1
             assert "job_id" not in {column["name"] for column in inspect(connection).get_columns("public_opportunity_evaluations")}
+            assert {tuple(item["column_names"]) for item in inspect(connection).get_unique_constraints("jobs")} == {
+                ("id", "owner_user_id"),
+            }
     engine.dispose()
 
 
