@@ -264,6 +264,7 @@ def start_backend(image: str, report: dict | None = None) -> None:
         "-e", f'CANDIDATE_ACCOUNT_IDS={{"{EMAIL_B}":"{OWNER_B}","{EMAIL_C}":"{OWNER_C}"}}',
         "-e", "SCHEDULER_ENABLED=false", "-e", "SEARCH_SCHEDULER_ENABLED=false",
         "-e", "LOCAL_DEVELOPMENT_MODE=false", "-e", "RESUME_GENERATION_GLOBAL_CONCURRENCY=1",
+        "-e", "PDF_MEMORY_DIAGNOSTICS=1",
         image,
         "python", "-c",
         (
@@ -320,12 +321,17 @@ def record_last_measurement(report: dict) -> None:
     except (OSError, RuntimeError, subprocess.SubprocessError):
         pass
     rss = hwm = None
+    cgroup_stat: dict[str, float] = {}
     try:
-        status = run(["docker", "exec", BACKEND_NAME, "cat", "/proc/1/status"], check=False)
+        status = run(["docker", "exec", BACKEND_NAME, "cat", "/proc/1/status", "/sys/fs/cgroup/memory.stat"], check=False)
         rss_match = re.search(r"(?m)^VmRSS:\s+(\d+)\s+kB", status)
         hwm_match = re.search(r"(?m)^VmHWM:\s+(\d+)\s+kB", status)
         rss = round(int(rss_match.group(1)) / 1024, 1) if rss_match else None
         hwm = round(int(hwm_match.group(1)) / 1024, 1) if hwm_match else None
+        for key in ("anon", "file", "file_mapped", "inactive_file", "kernel", "kernel_stack", "pagetables", "slab", "sock"):
+            match = re.search(rf"(?m)^{key}\s+(\d+)$", status)
+            if match:
+                cgroup_stat[f"{key}_mib"] = round(int(match.group(1)) / 1048576, 1)
     except (OSError, RuntimeError, subprocess.SubprocessError):
         pass
     state = None
@@ -345,6 +351,7 @@ def record_last_measurement(report: dict) -> None:
         "container_peak_mib": peak,
         "process_rss_mib": rss,
         "process_hwm_mib": hwm,
+        "cgroup_memory_stat_mib": cgroup_stat,
         "oom_killed": state.get("OOMKilled") if state else None,
         "restart_count": restart_count,
     }
@@ -371,7 +378,17 @@ def capture_container_diagnostics(report: dict, phase: str) -> None:
                "active_at_start", "active_after", "sql_queries", "memory_before", "memory_after"}
     telemetry: list[dict[str, str]] = []
     sanitized_logs: list[dict[str, str]] = []
+    pdf_memory: list[dict] = []
     for line in logs.splitlines():
+        if line.startswith('{"event":"pdf_compile_memory"'):
+            try:
+                sample = json.loads(line)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                sample = None
+            if isinstance(sample, dict) and sample.get("event") == "pdf_compile_memory":
+                pdf_memory.append(sample)
+                sanitized_logs.append(sample)
+            continue
         if "http_request " not in line and "scoring_stages " not in line and "memory_operation " not in line:
             continue
         fields = dict(re.findall(r"([a-z_]+)=([^\s]+)", line))
@@ -445,6 +462,7 @@ def capture_container_diagnostics(report: dict, phase: str) -> None:
         for item in sanitized_logs
     })
     report["sanitized_container_logs"] = list(sanitized_by_key.values())[-1000:]
+    report["pdf_memory_diagnostics"] = pdf_memory
     record_last_measurement(report)
     persist_report(report)
 
@@ -792,17 +810,48 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
         )
         if profile_update.status_code != 200 or resume_update.status_code != 200:
             raise RuntimeError("Profile or ResumeProfile invalidation update failed in isolated benchmark.")
-        invalidation_output = run([
-            "docker", "exec", "--workdir", "/app", BACKEND_NAME,
-            "python", "-m", "scripts.process_public_opportunity_evaluations",
-            "--batch-size", "100", "--max-batches", "5", "--enqueue-max-jobs", "500",
-        ])
-        invalidation_result = json.loads(invalidation_output)
-        if invalidation_result.get("completed", 0) < 1 or invalidation_result.get("failed"):
+        profile_worker_started = time.perf_counter()
+        invalidation_result = {"owners": 0, "stale": 0, "queued": 0, "claimed": 0, "completed": 0, "retried": 0, "failed": 0}
+        expected_profile_regenerations = size + 1
+        # enqueue_all_owners applies its 20,000-job budget fairly across all
+        # users. At 10,000 catalog rows, the changed owner's invalidations can
+        # span multiple bounded invocations; keep draining until its complete
+        # public/private slice has converged, or fail after a finite retry.
+        for _round in range(3):
+            invalidation_output = run([
+                "docker", "exec", "--workdir", "/app", BACKEND_NAME,
+                "python", "-m", "scripts.process_public_opportunity_evaluations",
+                "--batch-size", "100", "--max-batches", str(batch_limit), "--enqueue-max-jobs", "20000",
+            ])
+            current_invalidation = json.loads(invalidation_output)
+            for key in invalidation_result:
+                invalidation_result[key] += current_invalidation.get(key, 0)
+            if invalidation_result["completed"] >= expected_profile_regenerations and not invalidation_result["failed"]:
+                break
+        profile_worker_seconds = max(0.001, time.perf_counter() - profile_worker_started)
+        if invalidation_result.get("completed", 0) < expected_profile_regenerations or invalidation_result.get("failed"):
             raise RuntimeError(f"Profile changes did not regenerate durable scores: {invalidation_result}")
+        refreshed_profile_scores = []
+        for owner, email in BENCHMARK_USERS:
+            refreshed, _ = request(
+                client, shared_scoring_query, identity_headers(email, owner), report=report,
+            )
+            refreshed_items = refreshed.json().get("items", []) if refreshed.status_code == 200 else []
+            if len(refreshed_items) != 1 or refreshed_items[0].get("fit_score") is None:
+                raise RuntimeError(f"Profile invalidation did not converge to a current score for {owner}.")
+            refreshed_profile_scores.append({
+                "owner": owner,
+                "opportunity_id": refreshed_items[0]["id"],
+                "score": refreshed_items[0]["fit_score"],
+            })
         results["profile_invalidation"] = {
             "profile_update_latency_ms": round(profile_latency * 1000, 1),
             "resume_profile_update_latency_ms": round(resume_latency * 1000, 1),
+            "worker_duration_ms": round(profile_worker_seconds * 1000, 1),
+            "worker_evaluations_per_minute": round(
+                invalidation_result.get("completed", 0) * 60 / profile_worker_seconds, 1
+            ),
+            "current_public_scores_by_owner": refreshed_profile_scores,
             "worker": invalidation_result,
         }
         private_job_id = expected["private_job_ids"][OWNER_A]
@@ -855,7 +904,9 @@ def check_scale(size: int, expected: dict[str, int], report: dict) -> dict:
             incremental_output = run([
                 "docker", "exec", "--workdir", "/app", BACKEND_NAME,
                 "python", "-m", "scripts.process_public_opportunity_evaluations",
-            "--batch-size", "10", "--max-batches", "1", "--enqueue-max-jobs", "3",
+                # Use the normal bounded owner sweep. A budget of 3 alternates
+                # public/private work per owner and can select zero public rows.
+                "--batch-size", "10", "--max-batches", "1", "--enqueue-max-jobs", "20000",
             ])
             incremental_result = json.loads(incremental_output)
             if incremental_result.get("completed") != len(BENCHMARK_USERS) or incremental_result.get("failed"):

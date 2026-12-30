@@ -3,9 +3,12 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
+import stat
 import subprocess
 import tempfile
+import threading
 import time
 import unicodedata
 from copy import deepcopy
@@ -51,6 +54,13 @@ TEMPLATE_DIR = Path(__file__).resolve().parents[1] / "templates" / "resume"
 MAX_JOB_TEXT = 40_000
 MAX_PROFILE_TEXT = 40_000
 VERTICAL_MARGIN_POINTS = 0.58 * 72 * 2
+_MAX_ADVISED_RUNTIME_FILES = 64
+_MAX_ADVISED_RUNTIME_BYTES = 32 * 1024 * 1024
+_PDF_COMPILE_LIMIT = max(1, settings.resume_generation_global_concurrency)
+_PDF_COMPILE_SEMAPHORE = threading.BoundedSemaphore(_PDF_COMPILE_LIMIT)
+_PDF_COMPILE_LOCK = threading.Lock()
+_PDF_COMPILE_ACTIVE = 0
+_PDF_COMPILE_MAX_ACTIVE = 0
 
 CANONICAL_NAME = 'Alex Rivera'
 CANONICAL_DEGREE = 'B.S. in Computer Engineering'
@@ -2150,54 +2160,251 @@ def _validate_pdf_text(reader: Any) -> str:
     return extracted
 
 
+def _linux_process_memory(pid: int) -> dict[str, int | None]:
+    values: dict[str, int | None] = {"rss_bytes": None, "hwm_bytes": None}
+    try:
+        with open(f"/proc/{pid}/status", encoding="ascii") as status:
+            for line in status:
+                if line.startswith("VmRSS:"):
+                    values["rss_bytes"] = int(line.split()[1]) * 1024
+                elif line.startswith("VmHWM:"):
+                    values["hwm_bytes"] = int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return values
+
+
+def _cgroup_memory_snapshot() -> dict[str, int | None]:
+    snapshot: dict[str, int | None] = {"current_bytes": None}
+    try:
+        snapshot["current_bytes"] = int(Path("/sys/fs/cgroup/memory.current").read_text(encoding="ascii").strip())
+        snapshot["lifetime_peak_bytes"] = int(Path("/sys/fs/cgroup/memory.peak").read_text(encoding="ascii").strip())
+    except (OSError, ValueError):
+        return snapshot
+    try:
+        for line in Path("/sys/fs/cgroup/memory.stat").read_text(encoding="ascii").splitlines():
+            name, raw_value = line.split(maxsplit=1)
+            if name in {"anon", "file", "file_mapped", "inactive_file", "kernel", "kernel_stack", "pagetables", "slab", "sock"}:
+                snapshot[f"{name}_bytes"] = int(raw_value)
+    except (OSError, ValueError):
+        pass
+    return snapshot
+
+
+def _read_output_tail(path: Path, *, max_bytes: int = 1600) -> str:
+    try:
+        with path.open("rb") as output:
+            output.seek(max(0, path.stat().st_size - max_bytes))
+            return output.read(max_bytes).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _trim_unused_runtime_memory() -> dict[str, int | bool]:
+    """Release unused heap pages and give Linux a bounded code-cache hint."""
+    import gc
+
+    gc.collect()
+    malloc_trimmed = False
+    try:
+        import ctypes
+
+        malloc_trim = ctypes.CDLL(None).malloc_trim
+        malloc_trim.argtypes = [ctypes.c_size_t]
+        malloc_trim.restype = ctypes.c_int
+        malloc_trimmed = bool(malloc_trim(0))
+    except (AttributeError, OSError, TypeError):
+        pass
+
+    runtime_file_paths: set[str] = set()
+    try:
+        with open(f"/proc/{os.getpid()}/maps", encoding="utf-8", errors="replace") as maps:
+            for line_number, line in enumerate(maps):
+                if line_number >= 8192:
+                    break
+                fields = line.rstrip().split(maxsplit=5)
+                if (
+                    len(fields) == 6
+                    and "x" in fields[1]
+                    and fields[5].startswith("/")
+                    and not fields[5].endswith(" (deleted)")
+                ):
+                    runtime_file_paths.add(fields[5])
+    except OSError:
+        pass
+
+    advised_bytes = 0
+    advised_files = 0
+    if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+        for raw_path in sorted(runtime_file_paths)[:_MAX_ADVISED_RUNTIME_FILES]:
+            if advised_bytes >= _MAX_ADVISED_RUNTIME_BYTES:
+                break
+            try:
+                open_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+                descriptor = os.open(raw_path, open_flags)
+                try:
+                    file_stat = os.fstat(descriptor)
+                    if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_size <= 0:
+                        continue
+                    advice_length = min(file_stat.st_size, _MAX_ADVISED_RUNTIME_BYTES - advised_bytes)
+                    os.posix_fadvise(descriptor, 0, advice_length, os.POSIX_FADV_DONTNEED)
+                    advised_bytes += advice_length
+                    advised_files += 1
+                finally:
+                    os.close(descriptor)
+            except OSError:
+                continue
+    return {
+        "malloc_trimmed": malloc_trimmed,
+        "code_cache_files_advised": advised_files,
+        "code_cache_bytes_advised": advised_bytes,
+    }
+
+
 def _compile_latex_artifact(latex_source: str) -> tuple[bytes, int, float]:
-    with tempfile.TemporaryDirectory(prefix="resume-") as temp_name:
-        temp_dir = Path(temp_name)
-        tex_path = temp_dir / "resume.tex"
-        tex_path.write_text(latex_source, encoding="utf-8")
-        try:
-            result = subprocess.run(
-                [settings.tectonic_path, "--outdir", str(temp_dir), str(tex_path)],
-                cwd=temp_dir,
-                capture_output=True,
-                text=True,
-                timeout=settings.tectonic_timeout_seconds,
-                check=False,
-                shell=False,
-            )
-        except FileNotFoundError as exc:
-            raise RuntimeError("Tectonic is not installed. Configure TECTONIC_PATH.") from exc
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError("Resume compilation timed out.") from exc
-        if result.returncode != 0:
-            error = (result.stderr or result.stdout or "Unknown compilation error")[-1600:]
-            raise RuntimeError(f"LaTeX compilation failed: {error}")
-        pdf_path = temp_dir / "resume.pdf"
-        if not pdf_path.exists():
-            raise RuntimeError("Tectonic did not produce a PDF.")
-        pdf_bytes = pdf_path.read_bytes()
-        from pypdf import PdfReader
+    global _PDF_COMPILE_ACTIVE, _PDF_COMPILE_MAX_ACTIVE
+    diagnostics = os.getenv("PDF_MEMORY_DIAGNOSTICS", "").strip() == "1"
+    compile_started = time.perf_counter()
+    wait_started = time.perf_counter()
+    _PDF_COMPILE_SEMAPHORE.acquire()
+    wait_ms = (time.perf_counter() - wait_started) * 1000
+    with _PDF_COMPILE_LOCK:
+        _PDF_COMPILE_ACTIVE += 1
+        _PDF_COMPILE_MAX_ACTIVE = max(_PDF_COMPILE_MAX_ACTIVE, _PDF_COMPILE_ACTIVE)
+        active = _PDF_COMPILE_ACTIVE
+        max_active = _PDF_COMPILE_MAX_ACTIVE
 
-        reader = PdfReader(BytesIO(pdf_bytes))
-        _validate_pdf_text(reader)
-        page_count = len(reader.pages)
-        usage = 100.0
-        if page_count == 1:
-            page = reader.pages[0]
-            y_positions: list[float] = []
+    parent_before_trim = _linux_process_memory(os.getpid()) if diagnostics else {}
+    cgroup_before_trim = _cgroup_memory_snapshot() if diagnostics else {}
+    try:
+        runtime_trim = _trim_unused_runtime_memory()
+    except Exception as exc:  # Memory reclamation is advisory and must not block PDF generation.
+        logger.debug("Runtime memory trim was unavailable: %s", type(exc).__name__)
+        runtime_trim = {
+            "malloc_trimmed": False,
+            "code_cache_files_advised": 0,
+            "code_cache_bytes_advised": 0,
+        }
+    parent_before = _linux_process_memory(os.getpid()) if diagnostics else {}
+    cgroup_before = _cgroup_memory_snapshot() if diagnostics else {}
+    parent_peak = parent_before.get("rss_bytes")
+    parent_hwm = parent_before.get("hwm_bytes")
+    tectonic_peak = 0
+    tectonic_hwm = 0
+    tectonic_output_bytes = 0
+    pdf_artifact_bytes = 0
+    cgroup_peak: dict[str, int | None] = dict(cgroup_before)
+    status = "error"
+    try:
+        with tempfile.TemporaryDirectory(prefix="resume-") as temp_name:
+            temp_dir = Path(temp_name)
+            tex_path = temp_dir / "resume.tex"
+            stdout_path = temp_dir / "tectonic.stdout"
+            stderr_path = temp_dir / "tectonic.stderr"
+            tex_path.write_text(latex_source, encoding="utf-8")
+            try:
+                with stdout_path.open("wb") as stdout_file, stderr_path.open("wb") as stderr_file:
+                    process = subprocess.Popen(
+                        [settings.tectonic_path, "--outdir", str(temp_dir), str(tex_path)],
+                        cwd=temp_dir,
+                        stdout=stdout_file,
+                        stderr=stderr_file,
+                        shell=False,
+                        close_fds=True,
+                    )
+                    deadline = time.monotonic() + settings.tectonic_timeout_seconds
+                    while process.poll() is None:
+                        if diagnostics:
+                            parent_sample_memory = _linux_process_memory(os.getpid())
+                            parent_sample = parent_sample_memory.get("rss_bytes")
+                            parent_hwm_sample = parent_sample_memory.get("hwm_bytes")
+                            child_sample = _linux_process_memory(process.pid)
+                            cgroup_sample = _cgroup_memory_snapshot()
+                            if parent_sample is not None:
+                                parent_peak = max(parent_peak or 0, parent_sample)
+                            if parent_hwm_sample is not None:
+                                parent_hwm = max(parent_hwm or 0, parent_hwm_sample)
+                            if child_sample.get("rss_bytes") is not None:
+                                tectonic_peak = max(tectonic_peak, child_sample["rss_bytes"] or 0)
+                            if child_sample.get("hwm_bytes") is not None:
+                                tectonic_hwm = max(tectonic_hwm, child_sample["hwm_bytes"] or 0)
+                            for key, value in cgroup_sample.items():
+                                if value is not None:
+                                    cgroup_peak[key] = max(cgroup_peak.get(key) or 0, value)
+                        if time.monotonic() >= deadline:
+                            process.kill()
+                            process.wait()
+                            raise RuntimeError("Resume compilation timed out.")
+                        time.sleep(0.05 if diagnostics else 0.1)
+                    return_code = process.returncode
+                tectonic_output_bytes = stdout_path.stat().st_size + stderr_path.stat().st_size
+            except FileNotFoundError as exc:
+                raise RuntimeError("Tectonic is not installed. Configure TECTONIC_PATH.") from exc
+            if return_code != 0:
+                error = (_read_output_tail(stderr_path) or _read_output_tail(stdout_path) or "Unknown compilation error")
+                raise RuntimeError(f"LaTeX compilation failed: {error}")
+            pdf_path = temp_dir / "resume.pdf"
+            if not pdf_path.exists():
+                raise RuntimeError("Tectonic did not produce a PDF.")
+            pdf_bytes = pdf_path.read_bytes()
+            pdf_artifact_bytes = len(pdf_bytes)
+            from pypdf import PdfReader
 
-            def visitor(text: str, _cm: list[float], tm: list[float], _font: Any, _size: float) -> None:
-                if text.strip():
-                    y_positions.append(float(tm[5]))
+            reader = PdfReader(BytesIO(pdf_bytes))
+            _validate_pdf_text(reader)
+            page_count = len(reader.pages)
+            usage = 100.0
+            if page_count == 1:
+                page = reader.pages[0]
+                y_positions: list[float] = []
 
-            page.extract_text(visitor_text=visitor)
-            printable_height = float(page.mediabox.height) - VERTICAL_MARGIN_POINTS
-            if y_positions and printable_height:
-                usage = min(
-                    100.0,
-                    max(0.0, (max(y_positions) - min(y_positions) + 12) / printable_height * 100),
-                )
+                def visitor(text: str, _cm: list[float], tm: list[float], _font: Any, _size: float) -> None:
+                    if text.strip():
+                        y_positions.append(float(tm[5]))
+
+                page.extract_text(visitor_text=visitor)
+                printable_height = float(page.mediabox.height) - VERTICAL_MARGIN_POINTS
+                if y_positions and printable_height:
+                    usage = min(
+                        100.0,
+                        max(0.0, (max(y_positions) - min(y_positions) + 12) / printable_height * 100),
+                    )
+        status = "ok"
         return pdf_bytes, page_count, round(usage, 1)
+    finally:
+        parent_after = _linux_process_memory(os.getpid()) if diagnostics else {}
+        cgroup_after_cleanup = _cgroup_memory_snapshot() if diagnostics else {}
+        if diagnostics:
+            for key, value in cgroup_after_cleanup.items():
+                if value is not None:
+                    cgroup_peak[key] = max(cgroup_peak.get(key) or 0, value)
+            payload = {
+                "event": "pdf_compile_memory",
+                "status": status,
+                "duration_ms": round((time.perf_counter() - compile_started) * 1000, 1),
+                "semaphore_wait_ms": round(wait_ms, 1),
+                "configured_concurrency": _PDF_COMPILE_LIMIT,
+                "active_compilations": active,
+                "max_active_compilations": max_active,
+                "runtime_trim": runtime_trim,
+                "parent_rss_before_trim_bytes": parent_before_trim.get("rss_bytes"),
+                "parent_rss_before_bytes": parent_before.get("rss_bytes"),
+                "parent_rss_after_cleanup_bytes": parent_after.get("rss_bytes"),
+                "parent_rss_peak_bytes": parent_peak,
+                "parent_hwm_bytes": parent_hwm,
+                "tectonic_rss_peak_bytes": tectonic_peak or None,
+                "tectonic_hwm_bytes": tectonic_hwm or None,
+                "tectonic_output_bytes": tectonic_output_bytes,
+                "pdf_artifact_bytes": pdf_artifact_bytes,
+                "cgroup_before_trim_bytes": cgroup_before_trim,
+                "cgroup_before_bytes": cgroup_before,
+                "cgroup_peak_sampled_bytes": cgroup_peak,
+                "cgroup_after_cleanup_bytes": cgroup_after_cleanup,
+            }
+            logger.info("%s", json.dumps(payload, separators=(",", ":")))
+        with _PDF_COMPILE_LOCK:
+            _PDF_COMPILE_ACTIVE -= 1
+        _PDF_COMPILE_SEMAPHORE.release()
 
 
 def compile_latex(latex_source: str, max_pages: int = 1) -> bytes:
